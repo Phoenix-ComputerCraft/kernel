@@ -116,7 +116,7 @@ end
 
 eventHooks.terminate = eventHooks.terminate or {}
 eventHooks.terminate[#eventHooks.terminate+1] = function()
-    if currentTTY.frontmostProcess then syscalls.kill(KERNEL, nil, currentTTY.frontmostProcess.id, 2) terminal.write(currentTTY, "^T") end
+    if currentTTY.frontmostProcess then killProcess(currentTTY.frontmostProcess.id, 2) terminal.write(currentTTY, "^T") end
 end
 
 eventParameterMap = {

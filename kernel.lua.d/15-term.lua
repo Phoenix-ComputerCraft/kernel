@@ -1016,10 +1016,10 @@ function terminal.openterm(tty, process)
         if math.abs(lines) >= size.width then
             for y = 1, size.height do buffer[y] = {(' '):rep(size.width), buffer.colors.fg:rep(size.width), buffer.colors.bg:rep(size.width)} end
         elseif lines > 0 then
-            for i = lines + 1, size.height do buffer[i] = buffer[i - lines] end
+            for i = 1, size.height - lines do buffer[i] = buffer[i + lines] end
             for i = size.height - lines + 1, size.height do buffer[i] = {(' '):rep(size.width), buffer.colors.fg:rep(size.width), buffer.colors.bg:rep(size.width)} end
         elseif lines < 0 then
-            for i = 1, size.height + lines do buffer[i - lines] = buffer[i] end
+            for i = size.height, -lines + 1, -1 do buffer[i] = buffer[i + lines] end
             for i = 1, -lines do buffer[i] = {(' '):rep(size.width), buffer.colors.fg:rep(size.width), buffer.colors.bg:rep(size.width)} end
         else return end
         for i = 1, size.height do buffer.dirtyLines[i] = true end

@@ -1676,7 +1676,8 @@ function syscalls.netevent(process, thread, state)
 end
 
 function syscalls.checkuri(process, thread, uri)
-
+    -- TODO
+    return true
 end
 
 function registerLoopback()

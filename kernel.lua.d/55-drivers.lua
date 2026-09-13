@@ -999,7 +999,7 @@ function drivers.peripheral_speaker.methods:playSound(process, name, volume, spe
     return self.internalState.peripheral.call(self.id, "playNote", name, volume, speed)
 end
 
-function drivers.peripheral_speaker.methods:playAudio(audio, volume)
+function drivers.peripheral_speaker.methods:playAudio(process, audio, volume)
     expect(1, audio, "table")
     expect(2, volume, "number", "nil")
     if volume then expect.range(volume, 0, 3) end
