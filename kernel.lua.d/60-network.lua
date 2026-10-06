@@ -105,27 +105,7 @@ local usedMessageIDs = {}
     * buffer: data queue for the socket (string)
 ]]
 
--- TODO: Make a final decision on whether to use channels for PSP ports.
--- There's a limit on open channels, so that would arbitrarily limit
--- the number of sockets that could be open at once, much below the
--- port exhaustion limit. However, putting everything on the same
--- channel may cause too much chatter on the channel.
-
-local function tryClose(socket, port)
-    local devices = {}
-    for k in pairs(socket.devices) do devices[k] = true end
-    if openSockets[port] and openSockets[port].listen and openSockets[port].listen.process == socket.process then
-        for k in pairs(openSockets[port].listen.devices) do devices[k] = nil end
-    end
-    if openSockets[port] then
-        for _, s in pairs(openSockets[port]) do
-            if s.process == socket.process then
-                for k in pairs(s.devices) do devices[k] = nil end
-            end
-        end
-    end
-    for k in pairs(devices) do hardware.call(socket.process, hardware.get(k), "close", port) end
-end
+local phoenixNetworkingChannel = 20568 -- "PX" converted to decimal
 
 function protocols.send.link(info, destination, message)
     expect(2, destination, "number", "nil")
@@ -135,16 +115,18 @@ function protocols.send.link(info, destination, message)
         type = "link",
         source = os.computerID(),
         destination = destination,
+        inPort = info.inPort,
+        outPort = info.outPort,
         payload = message
     }
-    if destination == os.computerID() then os.queueEvent("modem_message", info.device.id, info.outPort or 0, info.inPort or 0, obj, 0)
-    else hardware.call(info.process or KERNEL, info.device, "transmit", info.outPort or 0, info.inPort or 0, obj) end
+    if destination == os.computerID() then os.queueEvent("modem_message", info.device.id, phoenixNetworkingChannel, phoenixNetworkingChannel, obj, 0)
+    else hardware.call(info.process or KERNEL, info.device, "transmit", phoenixNetworkingChannel, phoenixNetworkingChannel, obj) end
 end
 
 function protocols.send.arp_request(info, ip)
     expect.field(info, "device", "table")
     expect(2, ip, "string")
-    hardware.call(info.process or KERNEL, info.device, "transmit", 0, 0, {
+    hardware.call(info.process or KERNEL, info.device, "transmit", phoenixNetworkingChannel, phoenixNetworkingChannel, {
         PhoenixNetworking = true,
         type = "arp",
         reply = false,
@@ -158,7 +140,7 @@ function protocols.send.arp_reply(info, destination, destIP)
     expect.field(info, "device", "table")
     expect(2, destination, "number")
     expect(3, destIP, "string", "nil")
-    hardware.call(info.process or KERNEL, info.device, "transmit", 0, 0, {
+    hardware.call(info.process or KERNEL, info.device, "transmit", phoenixNetworkingChannel, phoenixNetworkingChannel, {
         PhoenixNetworking = true,
         type = "arp",
         reply = true,
@@ -349,28 +331,6 @@ function protocols.send.socket.connect(info, ip, port, socket)
         synchronize = true
     }, nil, function()
         socket.devices = {[info.device.uuid] = true}
-        local ok, err = pcall(hardware.call, info.process or KERNEL, info.device, "open", socket.localPort)
-        if not ok then
-            -- Trim some lingering time-wait sockets early to reclaim ports
-            local open = {}
-            for port, list in pairs(openSockets) do for replyPort, socket in pairs(list) do open[#open+1] = port .. " -> " .. replyPort end end
-            syslog.debug("Purging open channels", table.concat(open, ", "))
-            socketUpdate(true)
-            ok, err = pcall(hardware.call, info.process or KERNEL, info.device, "open", socket.localPort)
-            if not ok then
-                protocols.send.internet(info, ip, {
-                    PhoenixNetworking = true,
-                    type = "socket",
-                    sequence = socket.sendSeqNext,
-                    windowSize = 0,
-                    reset = true
-                })
-                socket.status = "error"
-                socket.error = err
-                return false
-            end
-        end
-
         socket.nextUpdate = os.epoch "utc" + 5000
         socket.process = info.process
         socket.retryCount = 0
@@ -570,15 +530,19 @@ local function makePDPHandle(socket, port)
     return obj
 end
 
--- prefilled entries in info: channel, replyChannel, device
+-- prefilled entries in info: device
 
 function protocols.recv.link(info, message)
     expect.field(message, "source", "number")
     expect.field(message, "destination", "number")
     expect.field(message, "payload", "table")
+    expect.field(message, "outPort", "number")
+    expect.field(message, "inPort", "number")
     syslog.debug("Received link message from", message.source, "to", message.destination)
     if message.destination ~= os.computerID() then return end
     info.sourceID = message.source
+    info.channel = message.outPort
+    info.replyChannel = message.inPort
     assert(message.payload.PhoenixNetworking)
     expect.field(message.payload, "type", "string")
     if not protocols.recv[message.payload.type] then error("Unknown protocol '" .. message.payload.type .. "'") end
@@ -616,7 +580,7 @@ function protocols.recv.internet(info, message)
     usedMessageIDs[message.messageID] = os.epoch "utc"
     if not ipconfig[info.device.uuid] or ipconfig[info.device.uuid].ip ~= dest then
         local retval = false
-        for _, v in pairs(networkListeners) do retval = v(message) or retval end
+        for _, v in pairs(networkListeners) do retval = v(message, info) or retval end
         return retval
     end
     if not arptable[info.device.uuid] or not arptable[info.device.uuid][info.sourceIP] then
@@ -748,7 +712,6 @@ function protocols.recv.socket(info, message)
             else
                 socket.status = "closed"
                 openSockets[info.channel][info.replyChannel] = nil
-                tryClose(socket, info.channel)
                 if socket.process then socket.process.eventQueue[#socket.process.eventQueue+1] = {"handle_status_change", {id = socket.id, status = "closed"}} end
                 return true
             end
@@ -784,7 +747,6 @@ function protocols.recv.socket(info, message)
                 syslog.debug("Socket closed")
                 socket.status = "closed"
                 openSockets[info.channel][info.replyChannel] = nil
-                tryClose(socket, info.channel)
                 if socket.process then socket.process.eventQueue[#socket.process.eventQueue+1] = {"handle_status_change", {id = socket.id, status = "closed"}} end
                 return true
             end
@@ -907,7 +869,6 @@ function socketUpdate(force)
             syslog.debug("Time wait finished on port " .. port)
             socket.status = "closed"
             openSockets[port][replyPort] = nil
-            if replyPort ~= "listen" then tryClose(socket, port) end
         end
     end end
     return event
@@ -955,7 +916,7 @@ eventHooks.modem_message[#eventHooks.modem_message+1] = function(ev)
         end
         if not ipconfig[node.uuid] or not ipconfig[node.uuid].up then return end
         syslog.debug(ev[2], safe_serialize(ev[5]))
-        local ok, err = pcall(protocols.recv[ev[5].type], {channel = ev[3], replyChannel = ev[4], device = node}, ev[5])
+        local ok, err = pcall(protocols.recv[ev[5].type], {device = node}, ev[5])
         if not ok then syslog.log({level = "debug", module = "Network"}, "Network event errored while processing:", err)
         else return err end
     end
@@ -1002,7 +963,6 @@ local function pdpHandler(process, options)
     }
     nextHandleID = nextHandleID + 1
     pdpListeners[localPort] = socket
-    for _, v in ipairs{hardware.find("modem")} do hardware.call(process, v, "open", localPort) end
     return makePDPHandle(socket, localPort)
 end
 
@@ -1426,13 +1386,6 @@ function syscalls.listen(process, thread, uri)
         for k, v in pairs(ipconfig) do
             if v.up and (ip == 0 or v.ip == ip) then
                 local dev = hardware.get(k)
-                if not pcall(hardware.call, process, dev, "open", URI.port) then
-                    local open = {}
-                    for port, list in pairs(openSockets) do for replyPort, socket in pairs(list) do open[#open+1] = port .. " -> " .. replyPort .. " (" .. socket.status .. ")" end end
-                    syslog.debug("Purging open channels", table.concat(open, ", "))
-                    socketUpdate(true)
-                    hardware.call(process, dev, "open", URI.port)
-                end
                 devices[dev.uuid] = true
             end
         end
@@ -1455,12 +1408,6 @@ function syscalls.listen(process, thread, uri)
     elseif URI.scheme == "pdp" then
         if not URI.port then error("Missing port") end
         if pdpListeners[URI.port] then error("Port already open") end
-        local ip = ipToNumber(URI.host)
-        for k, v in pairs(ipconfig) do
-            if v.up and (ip == 0 or v.ip == ip) then
-                hardware.call(process, hardware.get(k), "open", URI.port)
-            end
-        end
         pdpListeners[URI.port] = {
             process = process,
             listen = true,
@@ -1487,19 +1434,12 @@ function syscalls.unlisten(process, thread, uri)
         if not URI.port then error("Missing port") end
         if not openSockets[URI.port] or not openSockets[URI.port].listen then return end
         if openSockets[URI.port].listen.process ~= process then error("Port open in another process") end
-        for k in pairs(openSockets[URI.port].listen.devices) do hardware.call(process, hardware.get(k), "close", URI.port) end
         openSockets[URI.port].listen = nil
         -- TODO: harden this?
         return
     elseif URI.scheme == "pdp" then
         if not URI.port then error("Missing port") end
         if not pdpListeners[URI.port] then return end
-        local ip = ipToNumber(URI.host)
-        for k, v in pairs(ipconfig) do
-            if v.up and (ip == 0 or v.ip == ip) then
-                hardware.call(process, hardware.get(k), "close", URI.port)
-            end
-        end
         pdpListeners[URI.port] = nil
         return
     end
@@ -1518,7 +1458,7 @@ function syscalls.ipconfig(process, thread, device, info)
             expect.field(info, "netmask", "string", "number")
             t = {up = true}
             ipconfig[node.uuid] = t
-            hardware.call(KERNEL, node, "open", 0)
+            hardware.call(KERNEL, node, "open", phoenixNetworkingChannel)
         else return nil end
     end
     if info then
@@ -1549,8 +1489,8 @@ function syscalls.ipconfig(process, thread, device, info)
         end
         if info.up ~= nil then
             t.up = info.up
-            if t.up then hardware.call(KERNEL, node, "open", 0)
-            else hardware.call(KERNEL, node, "close", 0) end
+            if t.up then hardware.call(KERNEL, node, "open", phoenixNetworkingChannel)
+            else hardware.call(KERNEL, node, "close", phoenixNetworkingChannel) end
         end
         if not localRoute then routes[0][#routes[0]+1] = {
             source = bit32.band(t.ip, t.netmask),
@@ -1668,8 +1608,8 @@ end
 function syscalls.netevent(process, thread, state)
     if process.user ~= "root" then error("Permission denied") end
     expect(1, state, "boolean", "nil")
-    if state == true then networkListeners[process] = function(message)
-        process.eventQueue[#process.eventQueue+1] = {"network_event", deepcopy(message)}
+    if state == true then networkListeners[process] = function(message, info)
+        process.eventQueue[#process.eventQueue+1] = {"network_event", {message = deepcopy(message), senderID = info.sourceID, device = info.device.uuid}}
         return true
     end elseif state == false then networkListeners[process] = nil end
     return networkListeners[process] ~= nil
