@@ -52,12 +52,12 @@ function syscalls.syslog(process, thread, options, ...)
         options.process = options.process or process.id
         options.thread = options.thread or (thread and thread.id)
         options.level = options.level or 1
-        options.time = options.time or os.epoch "utc"
+        options.time = options.time or HAL.epoch "utc"
     else
         local n = args.n
         table.insert(args, 1, options)
         args.n = n + 1
-        options = {process = process.id, thread = thread and thread.id, level = 1, name = "default", time = os.epoch "utc"}
+        options = {process = process.id, thread = thread and thread.id, level = 1, name = "default", time = HAL.epoch "utc"}
     end
     local log = syslogs[options.name]
     if log == nil then error("No such log named " .. options.name, 0) end
@@ -298,8 +298,8 @@ function panic(message)
             syslog.log({level = "panic", traceback = true}, traceback)
         end
         syslog.log({level = "panic"}, "We are hanging here...")
+        TTY[1].cursorBlink = false
         terminal.redraw(TTY[1], true)
-        term.setCursorBlink(false)
         mainThread = nil
         if _HEADLESS then os.shutdown(1) end
         while true do coroutine.yield() end
@@ -315,7 +315,7 @@ xpcall(function()
 
     syslog.log("Starting Phoenix version", PHOENIX_VERSION, PHOENIX_BUILD)
     syslog.log("Initialized system logger")
-    syslog.log("System started at " .. systemStartTime .. " on computer " .. os.computerID() .. (os.computerLabel() and "('" .. os.computerLabel() .. "')" or ""))
+    syslog.log("System started at " .. systemStartTime .. " on computer " .. HAL.getComputerID() .. (HAL.getComputerLabel() and "('" .. HAL.getComputerLabel() .. "')" or ""))
     syslog.log("Computer host is " .. _HOST)
     if syslogs.default.file == nil then syslog.log({level = "notice"}, "An error occurred while opening the log file at /var/log/default.log:", err, ". System logs will not be saved to disk.") end
 end, panic)

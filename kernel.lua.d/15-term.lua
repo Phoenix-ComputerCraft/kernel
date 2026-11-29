@@ -43,25 +43,25 @@ function terminal.makeTTY(term, width, height)
         retval[y] = {(' '):rep(width), ('0'):rep(width), ('f'):rep(width)}
         retval.dirtyLines[y] = true
     end
+    retval.palette = deepcopy(HAL.nativePalette)
     for i = 0, 15 do
-        retval.palette[i] = {_G.term.nativePaletteColor(2^i)}
         retval.dirtyPalette[i] = true
     end
     return retval
 end
 
 do
-    local term_width, term_height = term.getSize()
+    local term_width, term_height = HAL.term_getSize()
     --- Stores all virtual TTYs for the main screen.
     TTY = {
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height),
-        terminal.makeTTY(term, term_width, term_height)
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height),
+        terminal.makeTTY(HAL.baseTerminal, term_width, term_height)
     }
 end
 --- Stores the TTY that is currently shown on screen.
@@ -77,13 +77,15 @@ end
 --- Stores what modifier keys are currently being held.
 keysHeld = {ctrl = false, alt = false, shift = false}
 
+local keys = HAL.keys
+
 eventHooks.term_resize = eventHooks.term_resize or {}
 eventHooks.char = eventHooks.char or {}
 eventHooks.paste = eventHooks.paste or {}
 eventHooks.key = eventHooks.key or {}
 eventHooks.key_up = eventHooks.key_up or {}
 eventHooks.term_resize[#eventHooks.term_resize+1] = function()
-    local w, h = term.getSize()
+    local w, h = HAL.term_getSize()
     for i = 1, 8 do terminal.resize(TTY[i], w, h) end
 end
 eventHooks.char[#eventHooks.char+1] = function(ev)
@@ -155,69 +157,7 @@ eventHooks.key_up[#eventHooks.key_up+1] = function(ev)
     elseif ev[2] == keys.leftShift or ev[2] == keys.rightShift then keysHeld.shift = false end
 end
 
---- Redraws the specified TTY if on-screen.
--- @tparam TTY tty The TTY to redraw
--- @tparam boolean full Whether to draw the full screen, or just the changed regions
-function terminal.redraw(tty, full)
-    if _HEADLESS and tty == TTY[1] and not tty.isLocked then return end -- in headless mode, terminal.write draws directly
-    if tty.process then tty.process.eventQueue[#tty.process.eventQueue+1] = {"tty_redraw", {id = tty.id}} return
-    elseif currentTTY ~= tty and not tty.isMonitor then return end
-    local term = tty.term
-    local buffer = tty
-    if tty.isLocked then
-        if tty.isGraphics then
-            term.setGraphicsMode(2)
-            if term.setFrozen then term.setFrozen(true) end
-            if full then
-                term.clear()
-                term.drawPixels(0, 0, tty.graphicsBuffer)
-                for i = 0, 255 do term.setPaletteColor(i, tty.graphicsBuffer.palette[i][1], tty.graphicsBuffer.palette[i][2], tty.graphicsBuffer.palette[i][3]) end
-            else
-                if tty.graphicsBuffer.frozen then
-                    if term.setFrozen then term.setFrozen(false) end
-                    return
-                end
-                for _, v in ipairs(tty.graphicsBuffer.dirtyRects) do
-                    if v.color then term.setPixel(v.x, v.y, v.color, v.width, v.height)
-                    else term.drawPixels(v.x, v.y, v) end
-                end
-                for i in pairs(tty.graphicsBuffer.dirtyPalette) do term.setPaletteColor(i, tty.graphicsBuffer.palette[i][1], tty.graphicsBuffer.palette[i][2],tty.graphicsBuffer.palette[i][3]) end
-            end
-            if term.setFrozen then term.setFrozen(false) end
-            buffer.dirtyRects, buffer.dirtyPalette = {}, {}
-            return
-        end
-        if term.setGraphicsMode then term.setGraphicsMode(false) end
-        buffer = tty.textBuffer
-    elseif tty.isGraphics then
-        term.setGraphicsMode(false)
-        tty.isGraphics = false
-    end
-    term.setCursorBlink(false)
-    if full then
-        term.clear()
-        for y = 1, tty.size.height do
-            term.setCursorPos(1, y)
-            term.blit(buffer[y][1], buffer[y][2], buffer[y][3])
-        end
-        for i = 0, 15 do term.setPaletteColor(2^i, buffer.palette[i][1], buffer.palette[i][2], buffer.palette[i][3]) end
-    else
-        for y in pairs(buffer.dirtyLines) do
-            if not buffer[y] then error(debug.traceback(y)) end
-            term.setCursorPos(1, y)
-            if #buffer[y][1] ~= #buffer[y][2] or #buffer[y][2] ~= #buffer[y][3] then
-                syslog.log({level = "critical"}, "Bug in text writer! Inequal lengths: " .. #buffer[y][1] .. ", " .. #buffer[y][2] .. ", " .. #buffer[y][3])
-                error("Invalid lengths")
-            end
-            term.blit(buffer[y][1], buffer[y][2], buffer[y][3])
-        end
-        for i in pairs(buffer.dirtyPalette) do term.setPaletteColor(2^i, buffer.palette[i][1], buffer.palette[i][2], buffer.palette[i][3]) end
-    end
-    term.setCursorPos(buffer.cursor.x, buffer.cursor.y)
-    term.setCursorBlink(buffer.cursorBlink)
-    term.setTextColor(2^tonumber(buffer.colors.fg, 16))
-    buffer.dirtyLines, buffer.dirtyPalette = {}, {}
-end
+terminal.redraw = HAL.terminalRedraw
 
 --- Resizes the TTY.
 -- @tparam TTY tty The TTY to resize
@@ -599,7 +539,7 @@ for i = 0x70, 0x7F do CSI[string.char(i)] = function(tty, params) end end
 -- @tparam TTY tty The TTY to write to
 -- @tparam string text The text to write
 function terminal.write(tty, text)
-    if _HEADLESS and tty == TTY[1] then return term.write(text) end
+    if _HEADLESS and tty == TTY[1] then return HAL.headlessWrite(text) end
     local start, size = 1, 0
     local function commit(x)
         if size == 0 then
@@ -860,7 +800,7 @@ function syscalls.termctl(process, thread, flags)
         for k, v in pairs(flags) do if process.stdout.flags[k] ~= nil then process.stdout.flags[k] = v end end
     end
     local t = deepcopy(process.stdout.flags)
-    t.hasgfx = term.getGraphicsMode ~= nil
+    t.hasgfx = HAL.termHasGraphics
     return t
 end
 
@@ -885,8 +825,8 @@ function terminal.openterm(tty, process)
         buffer[y] = {(' '):rep(size.width), ('0'):rep(size.width), ('f'):rep(size.width)}
         buffer.dirtyLines[y] = true
     end
+    buffer.palette = deepcopy(HAL.nativePalette)
     for i = 0, 15 do
-        buffer.palette[i] = {term.nativePaletteColor(2^i)}
         buffer.dirtyPalette[i] = true
     end
 
@@ -1080,11 +1020,11 @@ function terminal.openterm(tty, process)
         if l then return table.unpack(l, 1, 3) end
     end
 
-    local nativePaletteColor = term.nativePaletteColor
+    local nativePalette = HAL.nativePalette
     function win.nativePaletteColor(color)
         expect(1, color, "number")
         expect.range(color, 0, 15)
-        return nativePaletteColor(2^color)
+        return nativePalette[color][1], nativePalette[color][2], nativePalette[color][3]
     end
 
     for _, v in pairs(win) do setfenv(v, process.env) debug.protect(v) end
@@ -1113,7 +1053,7 @@ end
 -- TODO: make final decision on whether graphics terminals are 0-based or 1-based
 
 function terminal.opengfx(tty, process)
-    if not term.drawPixels then return nil, "Graphics mode not supported" end
+    if not HAL.termHasGraphics then return nil, "Graphics mode not supported" end
     if tty.isLocked then
         if tty.isGraphics and tty.frontmostProcess == process then return tty.screenHandle end
         return nil, "Terminal already in use"
@@ -1129,8 +1069,8 @@ function terminal.opengfx(tty, process)
     tty.isLocked = true
     tty.isGraphics = true
     for y = 1, size.height * 9 do buffer[y] = ('\15'):rep(size.width * 6) end
+    buffer.palette = deepcopy(HAL.nativePalette)
     for i = 0, 15 do
-        buffer.palette[i] = {term.nativePaletteColor(2^i)}
         buffer.dirtyPalette[i] = true
     end
     for i = 16, 255 do
@@ -1290,11 +1230,11 @@ function terminal.opengfx(tty, process)
         if not buffer.frozen and isptty then redraw(tty) end
     end
 
-    local nativePaletteColor = term.nativePaletteColor
+    local nativePalette = HAL.nativePalette
     function win.nativePaletteColor(color)
         expect(1, color, "number")
         expect.range(color, 0, 15)
-        return nativePaletteColor(2^color)
+        return nativePalette[color][1], nativePalette[color][2], nativePalette[color][3]
     end
 
     for _, v in pairs(win) do setfenv(v, process.env) debug.protect(v) end
@@ -1320,7 +1260,7 @@ function syscalls.mktty(process, thread, width, height)
     expect(2, height, "number")
     expect.range(width, 1)
     expect.range(height, 1)
-    local tty = terminal.makeTTY(term, width, height)
+    local tty = terminal.makeTTY(HAL.baseTerminal, width, height)
     tty.id = math.random(0, 0x7FFFFFFF)
     tty.process = process
     tty.scrollBuffer = {}

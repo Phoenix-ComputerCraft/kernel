@@ -105,9 +105,9 @@ local ttyEvents = {char = true, key = true, key_up = true, mouse_click = true, m
 
 local ok, err = xpcall(function()
 while processes[init_pid] do
-    if not allWaiting then os.queueEvent("__event_queue_back") end
+    if not allWaiting then HAL.queueEvent("__event_queue_back") end
     while true do
-        local ev = table.pack(yield())
+        local ev = table.pack(HAL.pullEvent())
         local name = ev[1]
         if name == "__event_queue_back" then break end
         local pushedEvent = false

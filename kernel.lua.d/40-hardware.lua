@@ -45,10 +45,10 @@ local PHOENIX_ROOT_UUID = "a6f53b7d-50f3-4e51-adef-8728c83e3f3a"
 
 --- Stores the root device for hardware.
 deviceTreeRoot = {
-    id = tostring(os.getComputerID()),
-    uuid = makeUUID(PHOENIX_ROOT_UUID, tostring(os.getComputerID())),
+    id = tostring(HAL.getComputerID()),
+    uuid = HAL.getUUID(makeUUID),
     parent = nil,
-    displayName = os.getComputerLabel() or "",
+    displayName = HAL.getComputerLabel() or "",
     drivers = {},
     metadata = {},      -- external static metadata table for driver use - this MUST NOT be modified after registration!
     internalState = {}, -- internal state table for driver use - this may change during use
@@ -407,7 +407,7 @@ function syscalls.cchost(process, thread)
 end
 
 function syscalls.uptime(process, thread)
-    return (os.epoch "utc" - systemStartTime) / 1000
+    return (HAL.epoch "utc" - systemStartTime) / 1000
 end
 
 function syscalls.attach(process, thread, side, _type, ...)
@@ -444,3 +444,5 @@ end
 function syscalls.kernargs(process, thread)
     return deepcopy(args)
 end
+
+HAL.initDrivers()

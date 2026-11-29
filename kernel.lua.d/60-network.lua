@@ -113,13 +113,13 @@ function protocols.send.link(info, destination, message)
     local obj = {
         PhoenixNetworking = true,
         type = "link",
-        source = os.computerID(),
+        source = HAL.getComputerID(),
         destination = destination,
         inPort = info.inPort,
         outPort = info.outPort,
         payload = message
     }
-    if destination == os.computerID() then os.queueEvent("modem_message", info.device.id, phoenixNetworkingChannel, phoenixNetworkingChannel, obj, 0)
+    if destination == HAL.getComputerID() then HAL.queueEvent("modem_message", info.device.id, phoenixNetworkingChannel, phoenixNetworkingChannel, obj, 0)
     else hardware.call(info.process or KERNEL, info.device, "transmit", phoenixNetworkingChannel, phoenixNetworkingChannel, obj) end
 end
 
@@ -130,7 +130,7 @@ function protocols.send.arp_request(info, ip)
         PhoenixNetworking = true,
         type = "arp",
         reply = false,
-        source = os.computerID(),
+        source = HAL.getComputerID(),
         sourceIP = ipconfig[info.device.uuid] and numberToIP(ipconfig[info.device.uuid].ip),
         destinationIP = ip
     })
@@ -144,7 +144,7 @@ function protocols.send.arp_reply(info, destination, destIP)
         PhoenixNetworking = true,
         type = "arp",
         reply = true,
-        source = os.computerID(),
+        source = HAL.getComputerID(),
         sourceIP = numberToIP(ipconfig[info.device.uuid].ip),
         destination = destination,
         destinationIP = destIP
@@ -156,7 +156,7 @@ function protocols.send.internet(info, destination, message, ttl, callback)
     local msg = {PhoenixNetworking = true, type = "internet", hopsLeft = ttl or 15, payload = message, destination = numberToIP(destination)}
     local id = randomString(32)
     msg.messageID = id
-    --usedMessageIDs[id] = os.epoch "utc"
+    --usedMessageIDs[id] = HAL.epoch "utc"
     local v
     for i = routes.maxn, 0, -1 do if routes[i] then
         for _, rt in ipairs(routes[i]) do
@@ -212,7 +212,7 @@ function protocols.send.internet(info, destination, message, ttl, callback)
         protocols.send.arp_request(info, numberToIP(v.destination))
         eventHooks.timer = eventHooks.timer or {}
         eventHooks.timer[#eventHooks.timer+1] = timer_func
-        timer = os.startTimer(2)
+        timer = HAL.startTimer(2)
         return
     elseif v.action == "broadcast" and ipconfig[v.device.uuid] and ipconfig[v.device.uuid].up then
         info.device = v.device
@@ -257,7 +257,7 @@ function protocols.send.internet(info, destination, message, ttl, callback)
         protocols.send.arp_request(info, numberToIP(destination))
         eventHooks.timer = eventHooks.timer or {}
         eventHooks.timer[#eventHooks.timer+1] = timer_func
-        timer = os.startTimer(2)
+        timer = HAL.startTimer(2)
         return
     elseif v.action == "unreachable" then
         local res = protocols.recv.control({}, {
@@ -331,7 +331,7 @@ function protocols.send.socket.connect(info, ip, port, socket)
         synchronize = true
     }, nil, function()
         socket.devices = {[info.device.uuid] = true}
-        socket.nextUpdate = os.epoch "utc" + 5000
+        socket.nextUpdate = HAL.epoch "utc" + 5000
         socket.process = info.process
         socket.retryCount = 0
         openSockets[socket.localPort] = openSockets[socket.localPort] or {}
@@ -356,8 +356,8 @@ function protocols.send.socket.data(info, message, socket)
 end
 
 function protocols.send.socket.ack(info, num, socket)
-    --if socket.lastAck and os.epoch "utc" - socket.lastAck < 50 then return end
-    socket.lastAck = os.epoch "utc"
+    --if socket.lastAck and HAL.epoch "utc" - socket.lastAck < 50 then return end
+    socket.lastAck = HAL.epoch "utc"
     return protocols.send.socket.data(info, {acknowledgement = num}, socket)
 end
 
@@ -539,7 +539,7 @@ function protocols.recv.link(info, message)
     expect.field(message, "outPort", "number")
     expect.field(message, "inPort", "number")
     syslog.debug("Received link message from", message.source, "to", message.destination)
-    if message.destination ~= os.computerID() then return end
+    if message.destination ~= HAL.getComputerID() then return end
     info.sourceID = message.source
     info.channel = message.outPort
     info.replyChannel = message.inPort
@@ -577,7 +577,7 @@ function protocols.recv.internet(info, message)
     syslog.debug("Received internet message from", message.source, "to", message.destination)
     expect.field(message, "payload", "table")
     if usedMessageIDs[expect.field(message, "messageID", "number", "string")] then return end
-    usedMessageIDs[message.messageID] = os.epoch "utc"
+    usedMessageIDs[message.messageID] = HAL.epoch "utc"
     if not ipconfig[info.device.uuid] or ipconfig[info.device.uuid].ip ~= dest then
         local retval = false
         for _, v in pairs(networkListeners) do retval = v(message, info) or retval end
@@ -645,7 +645,7 @@ function protocols.recv.socket(info, message)
         socket.sendSeqNext = socket.sendSeq + 2
         socket.sendSeqMax = socket.sendSeq + (message.windowSize or 0)
         socket.status = "syn-received"
-        socket.nextUpdate = os.epoch "utc" + 5000
+        socket.nextUpdate = HAL.epoch "utc" + 5000
         socket.retryCount = 0
         openSockets[info.channel][info.replyChannel] = socket
         openSockets[info.channel].listen = nil
@@ -680,7 +680,7 @@ function protocols.recv.socket(info, message)
         socket.recvSeq = message.sequence + 1
         socket.recvSeqMax = socket.recvSeq + (message.windowSize or 0)
         socket.outQueue = {}
-        socket.nextUpdate = os.epoch "utc" + 2000
+        socket.nextUpdate = HAL.epoch "utc" + 2000
         protocols.send.socket.ack({}, socket.recvSeq, socket)
         if socket.process then socket.process.eventQueue[#socket.process.eventQueue+1] = {"handle_status_change", {id = socket.id, status = "connected"}} end
         return true
@@ -730,7 +730,7 @@ function protocols.recv.socket(info, message)
             if message.acknowledgement >= socket.sendSeq and message.acknowledgement <= socket.sendSeqNext then
                 socket.status = "connected"
                 socket.outQueue = {}
-                socket.nextUpdate = os.epoch "utc" + 2000
+                socket.nextUpdate = HAL.epoch "utc" + 2000
                 if socket.process then socket.process.eventQueue[#socket.process.eventQueue+1] = {"network_request", {uri = socket.uri, ip = numberToIP(info.sourceIP), handle = makePSPHandle(socket)}} end
                 retval = true
             else
@@ -753,7 +753,7 @@ function protocols.recv.socket(info, message)
         elseif socket.status == "time-wait" then
             if message.final then
                 protocols.send.socket.ack({}, message.sequence, socket)
-                socket.nextUpdate = os.epoch "utc" + 10000
+                socket.nextUpdate = HAL.epoch "utc" + 10000
                 return
             end
         else
@@ -773,12 +773,12 @@ function protocols.recv.socket(info, message)
                         return true
                     end
                     socket.status = "time-wait"
-                    socket.nextUpdate = os.epoch "utc" + 10000
+                    socket.nextUpdate = HAL.epoch "utc" + 10000
                 end
             elseif socket.status == "closing" then
                 if message.acknowledgement == socket.sendSeqMax then
                     socket.status = "time-wait"
-                    socket.nextUpdate = os.epoch "utc" + 10000
+                    socket.nextUpdate = HAL.epoch "utc" + 10000
                 end
             end
         end
@@ -786,7 +786,7 @@ function protocols.recv.socket(info, message)
             if message.payload then
                 socket.buffer = socket.buffer .. message.payload
                 socket.nextAck = true
-                socket.nextUpdate = os.epoch "utc" + 100
+                socket.nextUpdate = HAL.epoch "utc" + 100
                 if socket.process then
                     syslog.debug("Sending data event to PID " .. socket.process.id)
                     socket.process.eventQueue[#socket.process.eventQueue+1] = {"handle_data_ready", {id = socket.id}}
@@ -813,7 +813,7 @@ function protocols.recv.socket(info, message)
                     socket.status = "closing"
                 else
                     socket.status = "time-wait"
-                    socket.nextUpdate = os.epoch "utc" + 10000
+                    socket.nextUpdate = HAL.epoch "utc" + 10000
                 end
             else
                 protocols.send.socket.ack({}, message.sequence, socket)
@@ -826,7 +826,7 @@ end
 
 -- This function is called every second, handling any timed updates that may be necessary for sockets.
 function socketUpdate(force)
-    local time = os.epoch "utc"
+    local time = HAL.epoch "utc"
     local event = false
     for port, list in pairs(openSockets) do for replyPort, socket in pairs(list) do
         if time >= socket.nextUpdate then
@@ -844,7 +844,7 @@ function socketUpdate(force)
                     if socket.process then socket.process.eventQueue[#socket.process.eventQueue+1] = {"handle_status_change", {id = socket.id, status = "error"}} event = true end
                 else
                     -- TODO: resend syn+ack packet
-                    socket.nextUpdate = os.epoch "utc" + 2000
+                    socket.nextUpdate = HAL.epoch "utc" + 2000
                 end
             elseif socket.status == "connected" then
                 for i = socket.sendSeq + 1, socket.sendSeqNext - 1 do
@@ -859,7 +859,7 @@ function socketUpdate(force)
                     protocols.send.socket.ack({}, socket.recvSeq - 1, socket)
                     socket.nextAck = nil
                 end
-                socket.nextUpdate = os.epoch "utc" + 2000
+                socket.nextUpdate = HAL.epoch "utc" + 2000
             elseif socket.status == "fin-wait" then
 
             elseif socket.status == "close-wait" then
@@ -922,11 +922,11 @@ eventHooks.modem_message[#eventHooks.modem_message+1] = function(ev)
     end
 end
 
-local socketTimer = os.startTimer(1)
+local socketTimer = HAL.startTimer(1)
 eventHooks.timer = eventHooks.timer or {}
 eventHooks.timer[#eventHooks.timer+1] = function(ev)
     if ev[2] == socketTimer then
-        socketTimer = os.startTimer(1)
+        socketTimer = HAL.startTimer(1)
         --syslog.debug("Triggering socket timer")
         return socketUpdate()
     end
@@ -973,11 +973,11 @@ end
 local httpRequests = {}
 local rednetOpenCount = {}
 local rednetHandles = {}
-local rednetChannel = os.computerID() % 65500
+local rednetChannel = HAL.getComputerID() % 65500
 local receivedRednetMessages = {}
 
 local httpHandler, wsHandler
-if http then
+if HAL.http then
     eventHooks.http_success = eventHooks.http_success or {}
     eventHooks.http_success[#eventHooks.http_success+1] = function(ev)
         local info = httpRequests[ev[2]]
@@ -1049,7 +1049,7 @@ if http then
         if rednetOpenCount[ev[2]] and (ev[3] == rednetChannel or ev[3] == 65535) and
         type(ev[5]) == "table" and type(ev[5].nMessageID) == "number" and
         ev[5].nMessageID == ev[5].nMessageID and not receivedRednetMessages[ev[5].nMessageID] and
-        ((ev[5].nRecipient and ev[5].nRecipient == os.computerID()) or ev[3] == 65535) then
+        ((ev[5].nRecipient and ev[5].nRecipient == HAL.getComputerID()) or ev[3] == 65535) then
             if rednetHandles[ev[5].nSender] then
                 for _, v in ipairs(rednetHandles[ev[5].nSender]) do
                     if not v.protocol or v.protocol == ev[5].sProtocol then
@@ -1077,7 +1077,7 @@ if http then
 
     -- TODO: Fix handle:read() not being equivalent to handle:read("*l")
 
-    local request = http.request
+    local request = HAL.http.request
     function httpHandler(process, options)
         expect.field(options, "encoding", "string", "nil")
         expect.field(options, "headers", "table", "nil")
@@ -1131,7 +1131,7 @@ if http then
             local url = options.url .. "#" .. info.id
             local ok, err = request{url = url, body = data, headers = options.headers, binary = options.encoding == "binary" or options.encoding == nil, method = options.method, redirect = options.redirect}
             if ok then
-                httpRequests[url] = info
+                httpRequests[err or url] = info
                 info.status = "connecting"
             else info.status, info.error = "error", err end
         end
@@ -1212,7 +1212,7 @@ if http then
         local url = options.url .. "#" .. info.id
         local ok, err = http.websocket(url, options.headers)
         if ok then
-            httpRequests[url] = info
+            httpRequests[err or url] = info
             info.status = "connecting"
         else return nil, err end
         return obj
@@ -1303,13 +1303,13 @@ local function rednetHandler(process, options)
         local msg = {
             nMessageID = msgid,
             nRecipient = id,
-            nSender = os.computerID(),
+            nSender = HAL.getComputerID(),
             message = data,
             sProtocol = info.protocol
         }
-        if id == os.computerID() then
+        if id == HAL.getComputerID() then
             for _, v in ipairs(modems) do
-                os.queueEvent("modem_message", v.id, rednetChannel, rednetChannel, msg, 0)
+                HAL.queueEvent("modem_message", v.id, rednetChannel, rednetChannel, msg, 0)
             end
         else
             receivedRednetMessages[msgid] = os.clock() + 9.5
@@ -1479,7 +1479,7 @@ function syscalls.ipconfig(process, thread, device, info)
             if localRoute then localRoute.source = bit32.band(t.ip, t.netmask) end
             if broadcastRoute then broadcastRoute.source = bit32.bor(bit32.band(t.ip, t.netmask), bit32.bnot(t.netmask)) end
             arptable[node.uuid] = arptable[node.uuid] or {}
-            arptable[node.uuid][t.ip] = os.computerID()
+            arptable[node.uuid][t.ip] = HAL.getComputerID()
         end
         if info.netmask then
             if type(info.netmask) == "number" then t.netmask = prefixToMask(info.netmask)
@@ -1636,7 +1636,7 @@ function registerLoopback()
             action = "broadcast",
             device = node
         }
-        arptable[node.uuid] = setmetatable({}, {__index = function() return os.computerID() end})
+        arptable[node.uuid] = setmetatable({}, {__index = function() return HAL.getComputerID() end})
         syslog.log("Configured IP for loopback device")
     end
 end

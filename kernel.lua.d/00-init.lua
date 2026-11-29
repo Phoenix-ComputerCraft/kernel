@@ -154,24 +154,6 @@ function unserialize(str)
     return assert(load("return " .. str, "=unserialize", "t", {}))()
 end
 
--- We need the keys API from CraftOS to be able to meaningfully decipher key constants.
-do
-    local file = fs.open("/rom/apis/keys.lua", "r")
-    local env = setmetatable({dofile = function() return expect end}, {__index = _G})
-    if _VERSION < "Lua 5.2" then env._ENV = env end
-    local fn
-    if loadstring and setfenv then
-        fn = loadstring(file.readAll(), "@/rom/apis/keys.lua")
-        setfenv(fn, env)
-    else
-        fn = load(file.readAll(), "@/rom/apis/keys.lua", "t", env)
-    end
-    file.close()
-    fn()
-    keys = {}
-    for k,v in pairs(env) do keys[k] = v end
-end
-
 -- load is the de facto loader - loadstring will no longer be available. Since load for strings isn't available on old versions of Lua/Cobalt, we shim it if necessary.
 local Cload = load
 if not pcall(load, "return", "=test", "t", {}) then
@@ -298,26 +280,6 @@ if _VERSION == "Lua 5.1" then
                 local args = table.pack(...)
                 return old_xpcall(function() return f(table.unpack(args, 1, args.n)) end, errh)
             else return old_xpcall(f, errh) end
-        end
-    end
-end
-
-
--- Fix fs.combine on older versions to allow variable arguments
-if tonumber(_HOST:match "ComputerCraft 1.(%d+)") < 95 then
-    -- The verbosity here fixes some issues with the sumneko Lua LSP.
-    ---@param base string
-    ---@param extra string
-    ---@return string
-    local oldc = fs.combine
-    ---@param p string
-    ---@param ... string
-    ---@return string
-    function fs.combine(p, ...)
-        if (...) ~= nil then
-            return oldc(p, fs.combine(...))
-        else
-            return p
         end
     end
 end
@@ -857,53 +819,6 @@ if not string.pack then
     end
 end
 
--- Early version of panic function, before log initialization finishes (this is redefined later to use syslog)
-function panic(message)
-    term.setBackgroundColor(32768)
-    term.setTextColor(16384)
-    term.setCursorBlink(false)
-    local x, y = term.getCursorPos()
-    x = 1
-    local w, h = term.getSize()
-    message = "panic: " .. (message or "unknown")
-    for word in message:gmatch "%S+" do
-        if x + #word >= w then
-            x, y = 1, y + 1
-            if y > h then
-                term.scroll(1)
-                y = y - 1
-            end
-        end
-        term.setCursorPos(x, y)
-        if x == 1 then term.clearLine() end
-        term.write(word .. " ")
-        x = x + #word + 1
-    end
-    x, y = 1, y + 1
-    if y > h then
-        term.scroll(1)
-        y = y - 1
-    end
-    if debug then
-        local traceback = debug.traceback(nil, 2)
-        for line in traceback:gmatch "[^\n]+" do
-            term.setCursorPos(1, y)
-            term.write(line)
-            y = y + 1
-            if y > h then
-                term.scroll(1)
-                y = y - 1
-            end
-        end
-    end
-    term.setCursorPos(1, y)
-    term.setTextColor(2)
-    term.write("panic: We are hanging here...")
-    mainThread = nil
-    if _HEADLESS then os.shutdown(1) end
-    while true do coroutine.yield() end
-end
-
 --- Small function to execute a syscall and error if it fails.
 -- @tparam string call The syscall to execute
 -- @tparam any ... The arguments to pass to the syscall
@@ -934,8 +849,6 @@ function split(str, sep)
     for match in str:gmatch("[^" .. (sep or "%s") .. "]+") do t[#t+1] = match end
     return t
 end
-
-local procTime = pcall(os.epoch, "nano") and function() return os.epoch "nano" / 1000000 end or (ccemux and function() return ccemux.nanoTime() / 1000000 end or function() return os.epoch "utc" end)
 
 local currentThread
 function getCurrentThread() return currentThread end
@@ -1100,24 +1013,8 @@ if _HEADLESS then
     args.headless = true
 end
 
-local function minver(version)
-    local res
-    if _CC_VERSION then res = version <= _CC_VERSION
-    elseif not _HOST then res = version <= os.version():gsub("CraftOS ", "")
-    elseif _HOST:match("ComputerCraft 1%.1%d+") ~= version:match("1%.1%d+") then
-      version = version:gsub("(1%.)([02-9])", "%10%2")
-      local host = _HOST:gsub("(ComputerCraft 1%.)([02-9])", "%10%2")
-      res = version <= host:match("ComputerCraft ([0-9%.]+)")
-    else res = version <= _HOST:match("ComputerCraft ([0-9%.]+)") end
-    return res
-end
-
-if not minver "1.87.0" then panic("Phoenix requires ComputerCraft 1.87.0 or later. Please upgrade your version of ComputerCraft.") end
-if jit and args.preemptive then panic("Phoenix does not support preemption when running under LuaJIT. Please set preemptive to false in the kernel arguments.") end
-if not debug and args.preemptive then panic("Phoenix does not support preemption without the debug API. Please set preemptive to false in the kernel arguments.") end
 if args.preemptive then PHOENIX_BUILD = PHOENIX_BUILD .. " PREEMPT" end
-if not getfenv then
-    if not debug then panic("Phoenix requires the debug API when running under Lua 5.2 and later.") end
+if not getfenv and debug then
     -- getfenv/setfenv replacements from https://leafo.net/guides/setfenv-in-lua52-and-above.html
     function getfenv(fn)
         local i = 1
@@ -1188,6 +1085,10 @@ globalMetatables = {
     ["thread"] = {__index = coroutine, __call = coroutine.resume},
     ["userdata"] = {}
 }
+
+if _VERSION >= "Lua 5.4" then
+    for k, v in pairs(debug.getmetatable("")) do globalMetatables["string"][k] = v end
+end
 
 local debug_getmetatable, debug_setmetatable = debug.getmetatable, debug.setmetatable
 function updateGlobalMetatables()
@@ -1405,3 +1306,10 @@ debug.protect(_G.load)
 if _G.load ~= Cload then debug.protect(Cload) end
 debug.protect(debug.getmetatable)
 debug.protect(debug.setmetatable)
+
+function protectTable(tbl)
+    for k, v in pairs(tbl) do
+        if type(v) == "function" then debug.protect(v) end
+    end
+    return tbl
+end

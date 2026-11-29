@@ -53,7 +53,7 @@ function makeRandom()
         expect(1, seed, "number")
         random_state_h, random_state_l = bit32.band(bit32.bxor(0x5, math.floor(seed / 0x100000000)), 0xFFFF), bit32.bxor(0xDEECE66D, math.floor(seed))
     end
-    randomseed(os.epoch "utc" * tonumber(tostring(next):match("%x+") or "1", 16))
+    randomseed(HAL.epoch "utc" * tonumber(tostring(next):match("%x+") or "1", 16))
     return random, randomseed
 end
 
@@ -457,12 +457,12 @@ function createLuaLib(process)
     }
 
     -- Nicely, we're providing a real `os` implementation instead of the jumbled mess CC gives us
-    local oldos = os
+    local oldos, epoch = os, HAL.epoch
     G.os = {
         clock = function() return do_syscall("clock") end,
         date = function(fmt, time)
             if type(fmt) == "string" and fmt:sub(1, 1) == "?" then
-                local d = oldos.date("!" .. fmt:sub(2), time or oldos.epoch "ingame" / 1000)
+                local d = oldos.date("!" .. fmt:sub(2), time or epoch "ingame" / 1000)
                 if type(d) == "table" then d.year = d.year - 1970 end
                 return d
             else return oldos.date(fmt, time) end
@@ -498,11 +498,11 @@ function createLuaLib(process)
             else return "C" end
         end,
         time = function(t)
-            if t == "ingame" then return oldos.epoch "ingame" / 1000
-            elseif t == "nano" then return ccemux and ccemux.nanoTime() or oldos.epoch "nano" end
+            if t == "ingame" then return epoch "ingame" / 1000
+            elseif t == "nano" then return ccemux and ccemux.nanoTime() or epoch "nano" end
             expect(1, t, "table", "nil")
             if t then return oldos.time(t)
-            else return oldos.epoch "utc" / 1000 end
+            else return epoch "utc" / 1000 end
         end,
         tmpname = function()
             local name = "/tmp/lua_"

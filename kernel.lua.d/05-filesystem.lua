@@ -1,6 +1,15 @@
 --- filesystem
 -- @section filesystem
 
+-- lead-out from HAL
+procTime = pcall(HAL.epoch, "nano") and function() return HAL.epoch "nano" / 1000000 end or (ccemux and function() return ccemux.nanoTime() / 1000000 end or function() return HAL.epoch "utc" end)
+panic = HAL.panic
+if jit and args.preemptive then panic("Phoenix does not support preemption when running under LuaJIT. Please set preemptive to false in the kernel arguments.") end
+if not debug and args.preemptive then panic("Phoenix does not support preemption without the debug API. Please set preemptive to false in the kernel arguments.") end
+if not debug and not getfenv then panic("Phoenix requires the debug API when running under Lua 5.2 and later.") end
+--- Stores the start time of the kernel.
+systemStartTime = HAL.epoch "utc"
+
 --[[
     CraftOS mount metadata is stored in the following format: {
         meta = {
@@ -68,40 +77,14 @@ fsevents = {}
 -- and the options table (if present). Paths passed to these methods (outside
 -- `new`) take a relative path to the mountpoint, NOT the absolute path.
 filesystems = {
-    craftos = {
-        meta = {
-            meta = {
-                type = "directory",
-                owner = "root",
-                permissions = {
-                    root = {read = true, write = true, execute = true}
-                },
-                worldPermissions = {read = true, write = false, execute = true},
-                setuser = false
-            },
-            contents = {
-                ["meta.ltn"] = {
-                    meta = {
-                        type = "file",
-                        owner = nil,
-                        permissions = {},
-                        worldPermissions = {read = false, write = false, execute = false},
-                        setuser = false
-                    }
-                }
-            }
-        },
-        metapath = "/meta.ltn",
-        lastDispatch = 0
-    },
     tmpfs = {},
-    drivefs = {},
     tablefs = {},
     bind = {},
 }
+for k, v in pairs(HAL.filesystems) do filesystems[k] = v end
 
 local function getRealPath(process, path)
-    local p = fs.combine(process.root, path:sub(1, 1) == "/" and "" or process.dir, path)
+    local p = HAL.fs_combine(process.root, path:sub(1, 1) == "/" and "" or process.dir, path)
     if "/" .. p .. "/" ~= process.root and p:find(process.root:sub(2), 1, true) ~= 1 then error(path .. ": No such file or directory", 4) end
     return p
 end
@@ -120,7 +103,7 @@ local function getMount(process, path, list)
     end
     if not maxPath then panic("Could not find mount for path " .. path .. ". Where is root?") end
     local parts = split(maxPath, "/\\")
-    local p = #fullPath >= #parts + 1 and fs.combine(table.unpack(fullPath, #parts + 1, #fullPath)) or ""
+    local p = #fullPath >= #parts + 1 and HAL.fs_combine(table.unpack(fullPath, #parts + 1, #fullPath)) or ""
     --syslog.debug(path, #parts, #fullPath, p)
     local mounts = mounts[maxPath]
     if list then return mounts, p, maxPath end
@@ -467,416 +450,6 @@ function filesystem.fifohandle(process, obj, mode)
 end
 filesystem.openfifo = filesystem.fifohandle -- compatibility
 
--- craftos fs implementation
-
-do
-    local file = fs.open("/meta.ltn", "r")
-    if file then
-        filesystems.craftos.meta = unserialize(file.readAll()) or filesystems.craftos.meta
-        filesystems.craftos.lastDispatch = os.epoch "utc"
-        file.close()
-    end
-end
-
-shutdownHooks[#shutdownHooks+1] = function()
-    syslog.log("Syncing filesystem")
-    local file = fs.open(filesystems.craftos.metapath, "w")
-    if file then
-        file.write(serialize(filesystems.craftos.meta, {compact = true}))
-        file.close()
-    end
-end
-
-if args.fsmeta then
-    local file = fs.open(args.fsmeta, "r")
-    if file then
-        local meta = unserialize(file.readAll())
-        file.close()
-        if meta then
-            local function merge(src, dest)
-                for k, v in pairs(src) do
-                    if dest[k] and type(dest[k]) == "table" and type(v) == "table" then merge(v, dest[k])
-                    else dest[k] = v end
-                end
-            end
-            merge(meta, filesystems.craftos.meta)
-        end
-    end
-end
-
-function filesystems.craftos:getmeta(user, path, nolink)
-    local stack = {}
-    local t = self.meta
-    local parts = split(path, "/\\")
-    for i, p in ipairs(parts) do
-        if p == ".." then
-            t = table.remove(stack)
-            if not t then return nil end
-        elseif not p:match "^%.*$" then
-            if not t then return nil
-            elseif t.meta.type ~= "directory" then error("Not a directory", 2)
-            elseif t.meta.permissions[user] then if not t.meta.permissions[user].execute then error("Permission denied", 2) end
-            elseif not t.meta.worldPermissions.execute then error("Permission denied", 2) end
-            stack[#stack+1] = t
-            t = t.contents[p]
-            if t and t.meta.type == "link" and not nolink then
-                local link = filesystem.combine(t.meta.link, table.unpack(parts, i + 1))
-                if fs.combine(link) == fs.combine(path) then error("Loop in link", 2) end
-                error {link = true, path = link, orig = path}
-            end
-        end
-    end
-    return t and t.meta
-end
-
-function filesystems.craftos:setmeta(user, path, meta, nolink)
-    local stack = {}
-    local t = self.meta
-    local name
-    local parts = split(path, "/\\")
-    for i, p in ipairs(parts) do
-        if p == ".." then
-            t = table.remove(stack)
-            if not t then error("Not a directory", 2) end
-        elseif not p:match "^%.*$" then
-            if t.meta.type ~= "directory" then error("Not a directory", 2)
-            elseif t.meta.permissions[user] then if not t.meta.permissions[user].execute then error("Permission denied", 2) end
-            elseif not t.meta.worldPermissions.execute then error("Permission denied", 2) end
-            if not t.contents[p] then t.contents[p] = { -- Initialize with default directory meta if not present
-                meta = {                                -- This means the directory was created on-disk but the metadata was never set
-                    type = "directory",                 -- We'll set it properly at the end (or something)
-                    owner = t.meta.owner or "root",
-                    permissions = {
-                        root = {read = true, write = true, execute = true}
-                    },
-                    worldPermissions = {read = true, write = false, execute = true},
-                    setuser = false
-                },
-                contents = {}
-            } end
-            stack[#stack+1] = t
-            t = t.contents[p]
-            name = p
-            if t and t.meta.type == "link" and not nolink then
-                local link = filesystem.combine(t.meta.link, table.unpack(parts, i + 1))
-                if fs.combine(link) == fs.combine(path) then error("Loop in link", 2) end
-                error {link = true, path = link, orig = path}
-            end
-        end
-    end
-    if meta ~= nil then
-        t.meta = {
-            type = meta.type,
-            owner = meta.owner,
-            permissions = deepcopy(meta.permissions),
-            worldPermissions = deepcopy(meta.worldPermissions),
-            setuser = meta.setuser,
-            link = meta.link
-        }
-        if meta.type ~= "directory" then t.contents = nil end
-    else stack[#stack].contents[name] = nil end
-    if os.epoch "utc" - self.lastDispatch > 1000 then
-        local file = assert(fs.open(self.metapath, "w"))
-        file.write(serialize(self.meta, {minified = true}))
-        file.close()
-        self.lastDispatch = os.epoch "utc"
-    end
-end
-
-function filesystems.craftos:new(process, path, options)
-    expect.field(options, "ro", "boolean", "nil")
-    -- CraftOS mounts will always require root
-    if process.user ~= "root" then error("Could not mount " .. path .. ": Permission denied", 3)
-    elseif not fs.isDir(path) then error("Could not mount " .. path .. ": No such directory", 3) end
-    return setmetatable({
-        path = path,
-        readOnly = options.ro
-    }, {__index = self})
-end
-
-function filesystems.craftos:open(process, path, mode)
-    local ok, stat = pcall(self.stat, self, process, path)
-    if not ok then
-        if type(stat) == "table" then error(stat) end
-        return nil, stat
-    elseif not stat then
-        if mode:sub(1, 1) == "w" or mode:sub(1, 1) == "a" then
-            if self.readOnly then return nil, "Read-only filesystem" end
-            local pok, pstat = pcall(self.stat, self, process, fs.getDir(path))
-            if not pok or not pstat then
-                if type(pstat) == "table" then error(pstat) end
-                local mok, err = pcall(self.mkdir, self, process, fs.getDir(path))
-                if not mok then
-                    if type(err) == "table" then error(err) end
-                    return nil, err:gsub("kernel:%d: ", "")
-                end
-                pstat = self:stat(process, fs.getDir(path))
-                if not pstat then return nil, "Could not stat " .. fs.getDir(path) end
-            end
-            if process.user ~= "root" then
-                local perms = pstat.permissions[process.user] or pstat.worldPermissions
-                if not perms.write then return nil, "Permission denied" end
-            end
-            local meta = {
-                type = "file",
-                owner = process.user,
-                permissions = deepcopy(pstat.permissions),
-                worldPermissions = deepcopy(pstat.worldPermissions),
-                setuser = false
-            }
-            -- We do a swap here so it doesn't break if pstat.owner == process.user
-            if pstat.owner then
-                local t = meta.permissions[pstat.owner]
-                meta.permissions[pstat.owner] = nil
-                meta.permissions[process.user] = t
-            end
-            self:setmeta(process.user, fs.combine(self.path, path), meta)
-            local file, err = fs.open(fs.combine(self.path, path), mode)
-            if not file then return file, err end
-            return setmetatable(file, {__name = "file"})
-        else return nil, "File not found" end
-    elseif stat.type == "directory" then return nil, "Is a directory" end
-    local perms = stat.permissions[process.user] or stat.worldPermissions
-    --syslog.debug(path, mode, perms.read, perms.write, perms.execute)
-    if process.user ~= "root" and ((mode:sub(1, 1) == "r" and not perms.read) or ((mode:sub(1, 1) == "w" or mode:sub(1, 1) == "a") and not perms.write)) then return nil, "Permission denied" end
-    if stat.type == "fifo" then
-        local meta = self:getmeta(process.user, fs.combine(self.path, path))
-        local fifo = fifos[meta]
-        if not fifo then
-            fifo = {data = ""}
-            fifos[meta] = fifo
-        end
-        return filesystem.fifohandle(process, fifo, mode)
-    end
-    local file, err = fs.open(fs.combine(self.path, path), mode)
-    if not file then return nil, err end
-    return setmetatable(file, {__name = "file"})
-end
-
-function filesystems.craftos:list(process, path)
-    local stat = self:stat(process, path)
-    if not stat or stat.type ~= "directory" then error(path .. ": Not a directory", 2) end
-    if process.user ~= "root" then
-        local perms = stat.permissions[process.user] or stat.worldPermissions
-        if not perms.read then error(path .. ": Permission denied", 2) end
-    end
-    return fs.list(fs.combine(self.path, path))
-end
-
--- TODO: Block access when a parent directory isn't readable
-function filesystems.craftos:stat(process, path, nolink)
-    local p = fs.combine(self.path, path)
-    if p:find(self.path:gsub("^/", ""):gsub("/$", ""), 1, false) ~= 1 then return nil end
-    local ok, attr = pcall(fs.attributes, p)
-    if not ok or not attr then return nil end
-    attr.type = attr.isDir and "directory" or "file"
-    attr.special = {}
-    attr.isDir = nil
-    if not attr.modified then attr.modified = attr.modification end
-    attr.modification = nil
-    attr.capacity = fs.getCapacity(p) or 0
-    attr.freeSpace = fs.getFreeSpace(p)
-    local ro = attr.isReadOnly
-    attr.isReadOnly = nil
-    local meta = self:getmeta(process.user, fs.combine(self.path, path), nolink)
-    -- The path may exist on the filesystem but have no metadata.
-    if meta then
-        attr.owner = meta.owner
-        attr.permissions = deepcopy(meta.permissions)
-        attr.worldPermissions = deepcopy(meta.worldPermissions)
-        attr.type = meta.type or attr.type
-        attr.setuser = meta.setuser
-        attr.link = meta.link
-    else
-        attr.owner = "root" -- all files are root-owned by default
-        attr.permissions = {
-            root = {read = true, write = true, execute = true}
-        }
-        attr.worldPermissions = {read = true, write = false, execute = true}
-        attr.setuser = false
-    end
-    if ro then
-        attr.worldPermissions.write = false
-        for _, v in pairs(attr.permissions) do v.write = false end
-    end
-    return attr
-end
-
-function filesystems.craftos:remove(process, path)
-    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
-    local stat = self:stat(process, path, true)
-    if not stat then return end
-    local function checkWriteRecursive(p)
-        local s = self:stat(process, p, true)
-        local perms = s.permissions[process.user] or s.worldPermissions
-        if process.user ~= "root" and not perms.write then error(p .. ": Permission denied", 3) end
-        if s.type == "directory" then
-            if process.user ~= "root" and not perms.read then error(p .. ": Permission denied", 3) end
-            for _, v in ipairs(fs.list(fs.combine(self.path, p))) do checkWriteRecursive(fs.combine(p, v)) end
-        end
-    end
-    checkWriteRecursive(path)
-    fs.delete(fs.combine(self.path, path))
-    self:setmeta(process.user, fs.combine(self.path, path), nil, true)
-end
-
-function filesystems.craftos:rename(process, from, to)
-    if self.readOnly then error("Read-only filesystem", 2) end
-    local fromstat = self:stat(process, from, true)
-    local tostat = self:stat(process, to, true)
-    if not fromstat then error(from .. ": No such file or directory", 2)
-    elseif tostat then error(to .. ": " .. tostat.type:gsub("%w", string.upper, 1) .. " already exists", 2) end
-    tostat = self:stat(process, fs.getDir(to))
-    if not tostat then
-        self:mkdir(process, fs.getDir(to))
-        tostat = self:stat(process, fs.getDir(to))
-    end
-    if process.user ~= "root" then
-        local perms = tostat.permissions[process.user] or tostat.worldPermissions
-        if not perms.write then error(to .. ": Permission denied", 2) end
-    end
-    fs.move(fs.combine(self.path, from), fs.combine(self.path, to))
-    self:setmeta(process.user, fs.combine(self.path, to), self:getmeta(process.user, fs.combine(self.path, from), true), true)
-    self:setmeta(process.user, fs.combine(self.path, from), nil, true)
-end
-
-function filesystems.craftos:mkdir(process, path)
-    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
-    local stat = self:stat(process, path)
-    if stat then
-        if stat.type == "directory" then return
-        else error(path .. ": File already exists", 2) end
-    end
-    local parts = split(path, "/\\")
-    local i = #parts
-    repeat
-        i=i-1
-        stat = self:stat(process, table.concat(parts, "/", 1, i))
-        if stat then
-            if stat.type == "directory" then break
-            else error(path .. ": File already exists", 2) end
-        end
-    until stat or i <= 0
-    if not stat then
-        if path:match "^/" then stat = assert(self:stat(process, "/"))
-        else stat = assert(filesystem.stat(process, process.dir)) end
-    end
-    if process.user ~= "root" then
-        local perms = stat.permissions[process.user] or stat.worldPermissions
-        if not perms.write then error(path .. ": Permission denied", 2) end
-    end
-    local meta = {
-        type = "directory",
-        owner = process.user,
-        permissions = deepcopy(stat.permissions),
-        worldPermissions = deepcopy(stat.worldPermissions)
-    }
-    if stat.owner then
-        local t = meta.permissions[stat.owner]
-        meta.permissions[stat.owner] = nil
-        meta.permissions[process.user] = t
-    end
-    i=i+1
-    while i <= #parts do
-        self:setmeta(process.user, fs.combine(self.path, table.concat(parts, "/", 1, i)), deepcopy(meta))
-        i=i+1
-    end
-    fs.makeDir(fs.combine(self.path, path))
-end
-
-function filesystems.craftos:link(process, path, location)
-    local stat = self:stat(process, path, true)
-    if stat then error(path .. ": File exists", 2) end
-    self:setmeta(process.user, fs.combine(self.path, path), nil, true)
-    assert(self:open(process, path, "w")).close()
-    local meta = self:getmeta(process.user, fs.combine(self.path, path), true)
-    meta.type, meta.link = "link", location
-    self:setmeta(process.user, fs.combine(self.path, path), meta, true)
-end
-
-function filesystems.craftos:mkfifo(process, path)
-    local stat = self:stat(process, path)
-    if stat then error(path .. ": File exists", 2) end
-    assert(self:open(process, path, "w")).close()
-    local meta = self:getmeta(process.user, fs.combine(self.path, path), true)
-    meta.type = "fifo"
-    self:setmeta(process.user, fs.combine(self.path, path), meta, true)
-end
-
-function filesystems.craftos:chmod(process, path, user, mode)
-    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
-    local stat = self:stat(process, path, true)
-    if not stat then error(path .. ": No such file or directory", 2) end
-    if not stat.owner or (process.user ~= "root" and process.user ~= stat.owner) then error(path .. ": Permission denied", 2) end
-    local perms
-    if user == nil then perms = stat.worldPermissions
-    else
-        perms = stat.permissions[user]
-        if not perms then
-            perms = deepcopy(stat.worldPermissions)
-            stat.permissions[user] = perms
-        end
-    end
-    if type(mode) == "string" then
-        if mode:match "^[%+%-=][rwxs]+$" then
-            local m = mode:sub(1, 1)
-            local t = {}
-            for c in mode:gmatch("[rwxs]") do
-                if c == "r" then t.read = true
-                elseif c == "w" then t.write = true
-                elseif c == "s" then t.setuser = true
-                else t.execute = true end
-            end
-            if m == "+" then
-                if t.read then perms.read = true end
-                if t.write then perms.write = true end
-                if t.execute then perms.execute = true end
-                if t.setuser then stat.setuser = true end
-            elseif m == "-" then
-                if t.read then perms.read = false end
-                if t.write then perms.write = false end
-                if t.execute then perms.execute = false end
-                if t.setuser then stat.setuser = false end
-            else
-                perms.read = t.read or false
-                perms.write = t.write or false
-                perms.execute = t.execute or false
-                stat.setuser = t.setuser or false
-            end
-        else
-            perms.read = mode:sub(1, 1) ~= "-"
-            perms.write = mode:sub(2, 2) ~= "-"
-            perms.execute = mode:sub(3, 3) ~= "-"
-            stat.setuser = mode:sub(3, 3) == "s"
-        end
-    elseif type(mode) == "number" then
-        stat.setuser = bit32.btest(mode, 8)
-        perms.read = bit32.btest(mode, 4)
-        perms.write = bit32.btest(mode, 2)
-        perms.execute = bit32.btest(mode, 1)
-    else
-        if mode.read ~= nil then perms.read = mode.read end
-        if mode.write ~= nil then perms.write = mode.write end
-        if mode.execute ~= nil then perms.execute = mode.execute end
-        if mode.setuser ~= nil then stat.setuser = mode.setuser end
-    end
-    self:setmeta(process.user, fs.combine(self.path, path), deepcopy(stat), true)
-end
-
-function filesystems.craftos:chown(process, path, owner)
-    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
-    local stat = self:stat(process, path, true)
-    if not stat then error(path .. ": No such file or directory", 2) end
-    if not stat.owner or (process.user ~= "root" and process.user ~= stat.owner) then error(path .. ": Permission denied", 2) end
-    stat.owner = owner
-    stat.setuser = false
-    self:setmeta(process.user, fs.combine(self.path, path), deepcopy(stat), true)
-end
-
-function filesystems.craftos:info()
-    return "craftos", self.path, {ro = self.readOnly}
-end
-
 -- tmpfs implementation
 -- tmpfs stores data in the same format as craftos meta, but with the addition of storing file data in .data
 
@@ -909,8 +482,8 @@ function filesystems.tmpfs:setpath(user, path, data, nolink)
             permissions = deepcopy(t.permissions),
             worldPermissions = deepcopy(t.worldPermissions),
             setuser = false,
-            created = os.epoch "utc",
-            modified = os.epoch "utc",
+            created = HAL.epoch "utc",
+            modified = HAL.epoch "utc",
             contents = {}
         } end
         t = t.contents[p]
@@ -934,14 +507,14 @@ function filesystems.tmpfs:new(process, src, options)
         },
         worldPermissions = {read = true, write = false, execute = true},
         setuser = false,
-        created = os.epoch "utc",
-        modified = os.epoch "utc",
+        created = HAL.epoch "utc",
+        modified = HAL.epoch "utc",
         contents = {}
     }, {__index = self})
 end
 
 function filesystems.tmpfs:_open_internal(process, path, mode)
-    local epoch = os.epoch
+    local epoch = HAL.epoch
     local data = self:getpath(process.user, path)
     if not data then return nil, "No such file" end
     if mode == "r" or mode == "rb" then return filesystem.readhandle(process, data.data, mode == "rb")
@@ -971,15 +544,15 @@ function filesystems.tmpfs:open(process, path, mode)
         return nil, stat
     elseif not stat then
         if mode:sub(1, 1) == "w" or mode:sub(1, 1) == "a" then
-            local pok, pstat = pcall(self.stat, self, process, fs.getDir(path))
+            local pok, pstat = pcall(self.stat, self, process, HAL.fs_getDir(path))
             if not pok or not pstat then
                 if type(pstat) == "table" then error(pstat) end
-                local mok, err = pcall(self.mkdir, self, process, fs.getDir(path))
+                local mok, err = pcall(self.mkdir, self, process, HAL.fs_getDir(path))
                 if not mok then
                     if type(err) == "table" then error(err) end
                     return nil, err:gsub("kernel:%d: ", "")
                 end
-                pstat = self:stat(process, fs.getDir(path))
+                pstat = self:stat(process, HAL.fs_getDir(path))
             end
             if process.user ~= "root" then
                 local perms = pstat.permissions[process.user] or pstat.worldPermissions
@@ -991,8 +564,8 @@ function filesystems.tmpfs:open(process, path, mode)
                 permissions = deepcopy(pstat.permissions),
                 worldPermissions = deepcopy(pstat.worldPermissions),
                 setuser = false,
-                created = os.epoch "utc",
-                modified = os.epoch "utc",
+                created = HAL.epoch "utc",
+                modified = HAL.epoch "utc",
                 data = ""
             }
             -- We do a swap here so it doesn't break if pstat.owner == process.user
@@ -1054,8 +627,8 @@ end
 
 function filesystems.tmpfs:remove(process, path)
     if self.readOnly then error("Read-only filesystem", 2) end
-    local parent = self:getpath(process.user, fs.getDir(path))
-    local name = fs.getName(path)
+    local parent = self:getpath(process.user, HAL.fs_getDir(path))
+    local name = HAL.fs_getName(path)
     if not parent or parent.type ~= "directory" or not parent.contents[name] then return end
     if process.user ~= "root" and not (parent.permissions[process.user] or parent.worldPermissions).write then error(path .. ": Permission denied", 2) end
     local data = parent.contents[name]
@@ -1070,25 +643,25 @@ function filesystems.tmpfs:remove(process, path)
     end
     checkWriteRecursive(data)
     parent.contents[name] = nil
-    parent.modified = os.epoch "utc"
+    parent.modified = HAL.epoch "utc"
 end
 
 function filesystems.tmpfs:rename(process, from, to)
     if self.readOnly then error("Read-only filesystem", 2) end
-    local fparent = self:getpath(process.user, fs.getDir(from))
-    local fname = fs.getName(from)
+    local fparent = self:getpath(process.user, HAL.fs_getDir(from))
+    local fname = HAL.fs_getName(from)
     if not fparent or fparent.type ~= "directory" or not fparent.contents[fname] then error(from .. ": No such file or directory", 2) end
     if process.user ~= "root" and not (fparent.permissions[process.user] or fparent.worldPermissions).write then error(from .. ": Permission denied", 2) end
     local fdata = fparent.contents[fname]
     if process.user ~= "root" and not (fdata.permissions[process.user] or fdata.worldPermissions).write then error(from .. ": Permission denied", 2) end
-    local tparent = self:getpath(process.user, fs.getDir(to))
-    local tname = fs.getName(to)
+    local tparent = self:getpath(process.user, HAL.fs_getDir(to))
+    local tname = HAL.fs_getName(to)
     if not tparent or tparent.type ~= "directory" then error(to .. ": No such file or directory", 2) end
     if process.user ~= "root" and not (tparent.permissions[process.user] or tparent.worldPermissions).write then error(to .. ": Permission denied", 2) end
     local tdata = tparent.contents[tname]
     if tdata then error(to .. ": File already exists", 2) end
     tparent.contents[tname], fparent.contents[fname] = fdata, nil
-    local time = os.epoch "utc"
+    local time = HAL.epoch "utc"
     fparent.modified, tparent.modified = time, time
 end
 
@@ -1106,11 +679,11 @@ function filesystems.tmpfs:mkdir(process, path)
                 owner = t.owner,
                 permissions = deepcopy(t.permissions),
                 worldPermissions = deepcopy(t.worldPermissions),
-                created = os.epoch "utc",
-                modified = os.epoch "utc",
+                created = HAL.epoch "utc",
+                modified = HAL.epoch "utc",
                 contents = {}
             }
-            t.modified = os.epoch "utc"
+            t.modified = HAL.epoch "utc"
         end
         t = t.contents[p]
         -- TODO: handle link traversal
@@ -1122,15 +695,15 @@ function filesystems.tmpfs:link(process, path, location)
     if self.readOnly then error("Read-only filesystem", 2) end
     local stat = self:stat(process, path)
     if stat then error(path .. ": File exists", 2) end
-    local pok, pstat = pcall(self.stat, self, process, fs.getDir(path))
+    local pok, pstat = pcall(self.stat, self, process, HAL.fs_getDir(path))
     if not pok or not pstat then
         if type(pstat) == "table" then error(pstat) end
-        local mok, err = pcall(self.mkdir, self, process, fs.getDir(path))
+        local mok, err = pcall(self.mkdir, self, process, HAL.fs_getDir(path))
         if not mok then
             if type(err) == "table" then error(err) end
             return nil, type(err) == "string" and err:gsub("kernel:%d: ", "") or err
         end
-        pstat = self:stat(process, fs.getDir(path))
+        pstat = self:stat(process, HAL.fs_getDir(path))
     end
     self:setpath(process.user, path, {
         type = "link",
@@ -1138,8 +711,8 @@ function filesystems.tmpfs:link(process, path, location)
         permissions = deepcopy(pstat.permissions),
         worldPermissions = deepcopy(pstat.worldPermissions),
         setuser = false,
-        created = os.epoch "utc",
-        modified = os.epoch "utc",
+        created = HAL.epoch "utc",
+        modified = HAL.epoch "utc",
         path = location
     }, true)
 end
@@ -1148,15 +721,15 @@ function filesystems.tmpfs:mkfifo(process, path)
     if self.readOnly then error("Read-only filesystem", 2) end
     local stat = self:stat(process, path)
     if stat then error(path .. ": File exists", 2) end
-    local pok, pstat = pcall(self.stat, self, process, fs.getDir(path))
+    local pok, pstat = pcall(self.stat, self, process, HAL.fs_getDir(path))
     if not pok or not pstat then
         if type(pstat) == "table" then error(pstat) end
-        local mok, err = pcall(self.mkdir, self, process, fs.getDir(path))
+        local mok, err = pcall(self.mkdir, self, process, HAL.fs_getDir(path))
         if not mok then
             if type(err) == "table" then error(err) end
             return nil, type(err) == "string" and err:gsub("kernel:%d: ", "") or err
         end
-        pstat = self:stat(process, fs.getDir(path))
+        pstat = self:stat(process, HAL.fs_getDir(path))
     end
     self:setpath(process.user, path, {
         type = "fifo",
@@ -1164,8 +737,8 @@ function filesystems.tmpfs:mkfifo(process, path)
         permissions = deepcopy(pstat.permissions),
         worldPermissions = deepcopy(pstat.worldPermissions),
         setuser = false,
-        created = os.epoch "utc",
-        modified = os.epoch "utc"
+        created = HAL.epoch "utc",
+        modified = HAL.epoch "utc"
     }, true)
 end
 
@@ -1241,60 +814,6 @@ function filesystems.tmpfs:info()
     return "tmpfs", "memory", {ro = self.readOnly}
 end
 
--- drivefs implementation
--- drivefs just inherits from craftos, but automatically locates drive mounts from hardware devices.
-
-setmetatable(filesystems.drivefs, {__index = filesystems.craftos})
-
-function filesystems.drivefs:stat(process, path)
-    local res, err = filesystems.craftos.stat(self, process, path)
-    if path == "" and res == nil then return {
-        size = 0,
-        type = "directory",
-        created = 0,
-        modified = 0,
-        owner = self.owner,
-        capacity = 0,
-        freeSpace = 0,
-        permissions = {[self.owner] = {read = false, write = true, execute = false}},
-        worldPermissions = {read = false, write = false, execute = false},
-        setuser = false
-    } end
-    return res, err
-end
-
-function filesystems.drivefs:new(process, src, options)
-    local drive = hardware.get(src)
-    if not drive then error("Could not find drive at " .. src) end
-    local path = hardware.call(process, drive, "getMountPath")
-    local fs = filesystems.craftos:new(process, path, options)
-    fs.drive = drive.uuid
-    fs.owner = process.user
-    fs.meta = {
-        meta = {
-            type = "directory",
-            owner = "root",
-            permissions = {
-                root = {read = true, write = true, execute = true}
-            },
-            worldPermissions = {read = true, write = false, execute = true},
-            setuser = false
-        },
-        contents = {}
-    }
-    fs.metapath = fs.combine(path, ".meta.ltn")
-    local file = fs.open(fs.metapath, "r")
-    if file then
-        fs.meta = unserialize(file.readAll()) or fs.meta
-        file.close()
-    end
-    return setmetatable(fs, {__index = self})
-end
-
-function filesystems.drivefs:info()
-    return "drivefs", self.drive, {ro = self.readOnly}
-end
-
 -- tablefs implementation
 -- tablefs just inherits from tmpfs, but automatically loads the structure from a file (and can optionally be saved).
 -- options: ro = do not allow writing to files; rw = flush data to disk after writing (neither = keep changes in memory only)
@@ -1305,7 +824,7 @@ function filesystems.tablefs:new(process, src, options)
     local t
     local file, err
     if process ~= KERNEL and mounts[""] then file, err = filesystem.open(process, src, "r")
-    else file, err = fs.open(src, "r") end
+    else file, err = HAL.openNativeFile(src, "r") options.ro = true end
     if file then
         local data = file.readAll() or ""
         file.close()
@@ -1323,8 +842,8 @@ function filesystems.tablefs:new(process, src, options)
             },
             worldPermissions = {read = true, write = false, execute = true},
             setuser = false,
-            created = os.epoch "utc",
-            modified = os.epoch "utc",
+            created = HAL.epoch "utc",
+            modified = HAL.epoch "utc",
             contents = {}
         }
     end
@@ -1360,43 +879,43 @@ function filesystems.bind:new(process, path, options)
 end
 
 function filesystems.bind:open(process, path, mode)
-    return filesystem.open(process, fs.combine(self.path, path), mode)
+    return filesystem.open(process, HAL.fs_combine(self.path, path), mode)
 end
 
 function filesystems.bind:list(process, path)
-    return filesystem.list(process, fs.combine(self.path, path))
+    return filesystem.list(process, HAL.fs_combine(self.path, path))
 end
 
 function filesystems.bind:stat(process, path, nolink)
-    return filesystem.stat(process, fs.combine(self.path, path), nolink)
+    return filesystem.stat(process, HAL.fs_combine(self.path, path), nolink)
 end
 
 function filesystems.bind:remove(process, path)
-    return filesystem.remove(process, fs.combine(self.path, path))
+    return filesystem.remove(process, HAL.fs_combine(self.path, path))
 end
 
 function filesystems.bind:rename(process, from, to)
-    return filesystem.rename(process, fs.combine(self.path, from), fs.combine(self.path, to))
+    return filesystem.rename(process, HAL.fs_combine(self.path, from), HAL.fs_combine(self.path, to))
 end
 
 function filesystems.bind:mkdir(process, path)
-    return filesystem.mkdir(process, fs.combine(self.path, path))
+    return filesystem.mkdir(process, HAL.fs_combine(self.path, path))
 end
 
 function filesystems.bind:link(process, path, location)
-    return filesystem.link(process, fs.combine(self.path, path), location)
+    return filesystem.link(process, HAL.fs_combine(self.path, path), location)
 end
 
 function filesystems.bind:mkfifo(process, path)
-    return filesystem.mkfifo(process, fs.combine(self.path, path))
+    return filesystem.mkfifo(process, HAL.fs_combine(self.path, path))
 end
 
 function filesystems.bind:chmod(process, path, user, mode)
-    return filesystem.chmod(process, fs.combine(self.path, path), user, mode)
+    return filesystem.chmod(process, HAL.fs_combine(self.path, path), user, mode)
 end
 
 function filesystems.bind:chown(process, path, owner)
-    return filesystem.chown(process, fs.combine(self.path, path), owner)
+    return filesystem.chown(process, HAL.fs_combine(self.path, path), owner)
 end
 
 function filesystems.bind:info()
@@ -1409,13 +928,13 @@ local function dofsevent(process, path, event, dir)
     local rp = getRealPath(process, path)
     if dir then
         if rp == "" then rp = nil
-        else rp = fs.getDir(rp) end
+        else rp = HAL.fs_getDir(rp) end
     end
     --syslog.debug("Triggering fsevents for", rp)
     if rp and fsevents[rp] then for _, v in pairs(fsevents[rp]) do
         local pp = rp
         if pp:find(v.root, 1, true) == 1 then pp = pp:sub(#v.root + 1) end
-        v.eventQueue[#v.eventQueue+1] = {"fsevent", {path = pp, event = event, name = dir and fs.getName(rp) or nil, process = process.id}}
+        v.eventQueue[#v.eventQueue+1] = {"fsevent", {path = pp, event = event, name = dir and HAL.fs_getName(rp) or nil, process = process.id}}
         wakeup(v)
     end end
 end
@@ -1586,7 +1105,7 @@ function filesystem.link(process, path, location)
     expect(0, process, "table")
     expect(1, path, "string")
     expect(2, location, "string")
-    if fs.combine(path) == fs.combine(location) then error("Cannot link file to itself", 2) end
+    if HAL.fs_combine(path) == HAL.fs_combine(location) then error("Cannot link file to itself", 2) end
     syslog.debug("Creating link", path, " => ", location)
     for _ = 1, 1000 do
         local mount, p = getMount(process, path)
@@ -1678,7 +1197,7 @@ function filesystem.chroot(process, path)
     expect(0, process, "table")
     expect(1, path, "string")
     if process.user ~= "root" then error("Could not change root: Permission denied", 2) end
-    local newroot = "/" .. fs.combine(process.root, path) .. "/"
+    local newroot = "/" .. HAL.fs_combine(process.root, path) .. "/"
     if newroot == "//" then newroot = "/" end
     if newroot:find(process.root, 1, true) ~= 1 then error("Could not change root: No such file or directory", 2) end
     local s = filesystem.stat(process, "/" .. path)
@@ -1756,7 +1275,7 @@ end
 -- @treturn string The final combined path
 function filesystem.combine(first, ...)
     expect(1, first, "string")
-    local str = fs.combine(first, ...)
+    local str = HAL.fs_combine(first, ...)
     if first:match "^/" then str = "/" .. str end
     return str
 end
@@ -1776,45 +1295,6 @@ function syscalls.mount(process, thread, ...) return filesystem.mount(process, .
 function syscalls.unmount(process, thread, ...) return filesystem.unmount(process, ...) end
 function syscalls.mountlist(process, thread, ...) return filesystem.mountlist(process, ...) end
 function syscalls.combine(process, thread, ...) return filesystem.combine(...) end
-
--- This syscall provides CraftOS APIs (and modules) without having to mount the entire ROM.
--- It uses the process's environment, so if the API requires other CraftOS APIs, load them
--- as globals in the process's environment first.
-function syscalls.loadCraftOSAPI(process, thread, apiName)
-    expect(1, apiName, "string")
-    local env
-    env = setmetatable({
-        dofile = function(path)
-            local file, err = fs.open(path, "rb")
-            if not file then error("Could not open module: " .. err, 0) end
-            local fn, err = load(file.readAll(), "@" .. path, nil, env)
-            file.close()
-            if not fn then error("Could not load module: " .. err, 0) end
-            return fn()
-        end,
-        require = function(name)
-            return env.dofile("rom/modules/main/" .. name:gsub("%.", "/") .. ".lua")
-        end
-    }, {__index = process.env})
-    env._ENV = env
-    if apiName:sub(1, 3) == "cc." then
-        local path = fs.combine("rom/modules/main", apiName:gsub("%.", "/") .. ".lua")
-        if not path:match "^/?rom/modules/main/" then error("Invalid module path", 0) end
-        return env.dofile(path)
-    else
-        if not apiName:match "^[a-z]+$" then error("Invalid API name", 0) end
-        local path = fs.combine("rom/apis", apiName .. ".lua")
-        local file, err = fs.open(path, "rb")
-        if not file then error("Could not open module: " .. err, 0) end
-        local fn, err = load(file.readAll(), "@" .. path, nil, env)
-        file.close()
-        if not fn then error("Could not load module: " .. err, 0) end
-        fn()
-        local t = {}
-        for k,v in pairs(env) do if k ~= "dofile" and k ~= "require" and k ~= "_ENV" then t[k] = v end end
-        return t
-    end
-end
 
 function syscalls.fsevent(process, thread, path, enabled)
     expect(1, path, "string")
@@ -1846,6 +1326,6 @@ xpcall(function()
                 else options[m] = true end
             end
         end
-        mounts[""] = {filesystems[args.rootfstype]:new(KERNEL, args.root, options)}
+        mounts[""] = {filesystems[args.rootfstype or HAL.defaultFilesystem]:new(KERNEL, args.root, options)}
     end
 end, panic)

@@ -24,7 +24,7 @@ function syscalls.timelockmutex(process, thread, mtx, timeout)
     expect(2, timeout, "number")
     if mtx.owner then
         if mtx.owner ~= thread.id then
-            local timer = os.startTimer(timeout)
+            local timer = HAL.startTimer(timeout)
             local info = {object = mtx, timeout = false, call = "timelockmutex"}
             thread.filter = function(process, thread, ev)
                 if ev[1] == "timer" and ev[2].id == timer then
@@ -84,7 +84,7 @@ function syscalls.timeacquiresemaphore(process, thread, sem, timeout)
     expect.field(sem, "count", "number")
     expect(2, timeout, "number")
     if sem.count <= 0 then
-        local timer = os.startTimer(timeout)
+        local timer = HAL.startTimer(timeout)
         local info = {object = sem, timeout = false, call = "timeacquiresemaphore"}
         thread.filter = function(process, thread, ev)
             if ev[1] == "timer" and ev[2].id == timer then

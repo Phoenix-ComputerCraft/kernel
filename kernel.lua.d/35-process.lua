@@ -332,7 +332,7 @@ function syscalls.exec(process, thread, path, ...)
         for _,v in ipairs{...} do args[i] = v i=i+1 end
         if args[0] == path then error("Recursive path detected while resolving shebang", 0) end
         syscalls.exec(process, thread, args[0], table.unpack(args, 1, i))
-        process.name = "/" .. fs.combine(path:sub(1, 1) == "/" and "" or process.dir, path)
+        process.name = "/" .. HAL.fs_combine(path:sub(1, 1) == "/" and "" or process.dir, path)
     else
         local func, err
         for _, loader in ipairs(process_loaders) do
@@ -340,7 +340,7 @@ function syscalls.exec(process, thread, path, ...)
             if func then break end
         end
         if not func then error("Could not execute file: " .. err, 0) end
-        process.name = "/" .. fs.combine(path:sub(1, 1) == "/" and "" or process.dir, path)
+        process.name = "/" .. HAL.fs_combine(path:sub(1, 1) == "/" and "" or process.dir, path)
         process.threads = {
             [0] = {
                 id = 0,

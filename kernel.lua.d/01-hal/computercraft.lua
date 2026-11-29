@@ -1,3 +1,859 @@
+---@class HAL
+---@field terminalRedraw fun(tty:TTY,full:boolean)
+---@field baseTerminal table
+---@field nativePalette [number, number, number][16]
+---@field term_getSize fun():number,number
+---@field termHasGraphics boolean
+---@field headlessWrite fun(text:string)
+---@field panic fun(message:string)
+---@field filesystems filesystem[]
+---@field defaultFilesystem string
+---@field fs_combine fun(...:string):string
+---@field fs_getName fun(path:string):string
+---@field fs_getDir fun(path:string):string
+---@field openNativeFile fun(path:string,mode:string):ccTweaked.fs.Handle
+---@field keys table
+---@field pullEvent fun():...
+---@field queueEvent fun(event:string,...)
+---@field http table|nil
+---@field initDrivers fun()
+---@field getComputerLabel fun():string|nil
+---@field setComputerLabel fun(label: string|nil)
+---@field getComputerID fun():number
+---@field getUUID fun(makeUUID:fun(parent:string,child:string):string):string
+---@field epoch fun(type:string|nil):number
+---@field shutdown fun()
+---@field reboot fun()
+---@field startTimer fun(timeout:number):number
+---@field cancelTimer fun(id:number)
+---@field setAlarm fun(timeout:number):number
+---@field cancelAlarm fun(id:number)
+HAL = {
+    baseTerminal = term,
+    nativePalette = {},
+    term_getSize = term.getSize,
+    termHasGraphics = term.drawPixels ~= nil,
+    filesystems = {
+        craftos = {
+            meta = {
+                meta = {
+                    type = "directory",
+                    owner = "root",
+                    permissions = {
+                        root = {read = true, write = true, execute = true}
+                    },
+                    worldPermissions = {read = true, write = false, execute = true},
+                    setuser = false
+                },
+                contents = {
+                    ["meta.ltn"] = {
+                        meta = {
+                            type = "file",
+                            owner = nil,
+                            permissions = {},
+                            worldPermissions = {read = false, write = false, execute = false},
+                            setuser = false
+                        }
+                    }
+                }
+            },
+            metapath = "/meta.ltn",
+            lastDispatch = 0
+        },
+        drivefs = {},
+    },
+    headlessWrite = term.write,
+    defaultFilesystem = "craftos",
+    fs_combine = fs.combine,
+    fs_getName = fs.getName,
+    fs_getDir = fs.getDir,
+    openNativeFile = fs.open,
+    pullEvent = coroutine.yield,
+    queueEvent = os.queueEvent,
+    http = http,
+    peripheral = peripheral,
+}
+for i = 0, 15 do HAL.nativePalette[i] = {term.nativePaletteColor(2^i)} end
+for k, v in pairs(os) do HAL[k] = v end
+
+-- We need the keys API from CraftOS to be able to meaningfully decipher key constants.
+do
+    local file = fs.open("/rom/apis/keys.lua", "r")
+    local env = setmetatable({dofile = function() return expect end}, {__index = _G})
+    if _VERSION < "Lua 5.2" then env._ENV = env end
+    local fn
+    if loadstring and setfenv then
+        fn = loadstring(file.readAll(), "@/rom/apis/keys.lua")
+        setfenv(fn, env)
+    else
+        fn = load(file.readAll(), "@/rom/apis/keys.lua", "t", env)
+    end
+    file.close()
+    fn()
+    local keys = env
+    local keymap = {}
+    HAL.keys = keymap
+    local maxkey = 0
+    for _, v in pairs(keys) do if type(v) == "number" then maxkey = math.max(maxkey, v) end end
+    if table.create then keymap = table.create(maxkey, 0) else
+        -- We're using some sneaky hacks here to be able to ensure the LUT is allocated as an array and not a hashmap
+        -- Essentially, we load a pre-assembled function with the instructions `NEWTABLE 0 $maxkey 0; RETURN 0 2`
+        -- This depends on the Lua version, so we implement it specially for each version detected
+        -- (Note: This no longer works as of CC:T 1.109, but we'll keep it here because it's cool.)
+        local code
+        local dump_ok, template = pcall(string.dump, function() end)
+        if dump_ok then
+            local tabsize = (function(x)
+                if x < 8 then return x end
+                local e = 0
+                while x >= 128 do x, e = bit32.rshift(x + 0xf, 4), e + 4 end
+                while x >= 16 do x, e = bit32.rshift(x + 1, 1), e + 1 end
+                return bit32.bor((e + 1) * 8, x - 8)
+            end)(maxkey)
+            syslog.debug("Key table sizes:", maxkey, tabsize)
+            if _VERSION == "Lua 5.1" then code = template:sub(1, 12) .. ("I" .. template:byte(9) .. "IIBBBBIIIIIIII"):pack(0, 0, 0, 0, 0, 0, 1, 2, tabsize * 0x800000 + 10, 0x0100001E, 0, 0, 0, 0, 0)
+            elseif _VERSION == "Lua 5.2" then code = template:sub(1, 18) .. ("IIBBBIIIIIIIIII"):pack(0, 0, 0, 0, 1, 2, tabsize * 0x800000 + 11, 0x0100001F, 0, 0, 0, 0, 0, 0, 0)
+            elseif _VERSION == "Lua 5.3" then code = template:sub(1, 17 + ("jn"):packsize()) .. ("BBIIBBBIIIIIIIII"):pack(0, 0, 0, 0, 0, 0, 1, 2, tabsize * 0x800000 + 11, 0x01000026, 0, 0, 0, 0, 0, 0)
+            elseif _VERSION == "Lua 5.4" then code = template:sub(1, 15 + ("jn"):packsize()) .. ("BBBBBBBBIIIBBBBBBB"):pack(0, 0x80, 0x80, 0x80, 0, 0, 1, 0x83, 0x00000013, maxkey * 0x80 + 82, 0x00008048, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80) end
+            if code then
+                local fn, err = load(code, nil, "b")
+                if fn then keymap = fn() else syslog.debug("Could not load key table code:", err) end
+            end
+        end
+        if not keymap then
+            -- Fall back on text Lua allocation method
+            --- Stores a mapping of CraftOS keys to Phoenix keycodes.
+            keymap = load("return {" .. ("nil,"):rep(maxkey) .. "}")()
+        end
+    end
+    -- Letters, numpad numbers and function keys are easy
+    for i = 0x61, 0x7A do keymap[keys[string.char(i)]] = i end
+    for i = 0x81, 0x99 do if keys["f" .. bit32.band(i, 31)] then keymap[keys["f" .. bit32.band(i, 31)]] = i end end
+    for i = 0xA0, 0xA9 do keymap[keys["numPad" .. bit32.band(i, 15)]] = i end
+    -- The rest have to be added manually
+    keymap[keys.backspace] = 0x08
+    keymap[keys.tab] = 0x09
+    keymap[keys.enter or keys["return"]] = 0x0A
+    keymap[keys.space] = 0x20
+    keymap[keys.apostrophe] = 0x27
+    keymap[keys.comma] = 0x2C
+    keymap[keys.minus] = 0x2D
+    keymap[keys.period] = 0x2E
+    keymap[keys.slash] = 0x2F
+    keymap[keys.zero] = 0x30
+    keymap[keys.one] = 0x31
+    keymap[keys.two] = 0x32
+    keymap[keys.three] = 0x33
+    keymap[keys.four] = 0x34
+    keymap[keys.five] = 0x35
+    keymap[keys.six] = 0x36
+    keymap[keys.seven] = 0x37
+    keymap[keys.eight] = 0x38
+    keymap[keys.nine] = 0x39
+    keymap[keys.semicolon or keys.semiColon] = 0x3B
+    keymap[keys.equals] = 0x3D
+    keymap[keys.leftBracket] = 0x5B
+    keymap[keys.backslash] = 0x5C
+    keymap[keys.rightBracket] = 0x5D
+    keymap[keys.grave] = 0x60
+    keymap[keys.delete] = 0x7F
+    keymap[keys.insert] = 0x80
+    if keys.convert then keymap[keys.convert] = 0x9A end
+    if keys.noconvert then keymap[keys.noconvert] = 0x9B end
+    if keys.kana then keymap[keys.kana] = 0x9C end
+    if keys.kanji then keymap[keys.kanji] = 0x9D end
+    if keys.yen then keymap[keys.yen] = 0x9E end
+    keymap[keys.numPadDecimal] = 0x9F
+    keymap[keys.numPadAdd] = 0xAA
+    keymap[keys.numPadSubtract] = 0xAB
+    if keys.numPadMultiply then keymap[keys.numPadMultiply] = 0xAC end
+    keymap[keys.numPadDivide] = 0xAD
+    keymap[keys.numPadEqual or keys.numPadEquals] = 0xAE
+    keymap[keys.numPadEnter] = 0xAF
+    keymap[keys.leftCtrl] = 0xB0
+    keymap[keys.rightCtrl] = 0xB1
+    keymap[keys.leftAlt] = 0xB2
+    keymap[keys.rightAlt] = 0xB3
+    keymap[keys.leftShift] = 0xB4
+    keymap[keys.rightShift] = 0xB5
+    if keys.leftSuper then keymap[keys.leftSuper] = 0xB6 end
+    if keys.rightSuper then keymap[keys.rightSuper] = 0xB7 end
+    keymap[keys.capsLock] = 0xB8
+    keymap[keys.numLock] = 0xB9
+    keymap[keys.scrollLock or keys.scollLock] = 0xBA
+    if keys.printScreen then keymap[keys.printScreen] = 0xBB end
+    keymap[keys.pause] = 0xBC
+    if keys.menu then keymap[keys.menu] = 0xBD end
+    if keys.stop then keymap[keys.stop] = 0xBE end
+    if keys.ax then keymap[keys.ax] = 0xBF end
+    keymap[keys.up] = 0xC0
+    keymap[keys.down] = 0xC1
+    keymap[keys.left] = 0xC2
+    keymap[keys.right] = 0xC3
+    keymap[keys.pageUp] = 0xC4
+    keymap[keys.pageDown] = 0xC5
+    keymap[keys.home] = 0xC6
+    keymap[keys["end"]] = 0xC7
+    if keys.circumflex or keys.cimcumflex then keymap[keys.circumflex or keys.cimcumflex] = 0xC8 end
+    if keys.at then keymap[keys.at] = 0xC9 end
+    if keys.colon then keymap[keys.colon] = 0xCA end
+    if keys.underscore then keymap[keys.underscore] = 0xCB end
+end
+
+-- Fix fs.combine on older versions to allow variable arguments
+if tonumber(_HOST:match "ComputerCraft 1.(%d+)") < 95 then
+    -- The verbosity here fixes some issues with the sumneko Lua LSP.
+    ---@param base string
+    ---@param extra string
+    ---@return string
+    local oldc = fs.combine
+    ---@param p string
+    ---@param ... string
+    ---@return string
+    function fs.combine(p, ...)
+        if (...) ~= nil then
+            return oldc(p, fs.combine(...))
+        else
+            return p
+        end
+    end
+end
+
+-- Early version of panic function, before log initialization finishes (this is redefined later to use syslog)
+function HAL.panic(message)
+    term.setBackgroundColor(32768)
+    term.setTextColor(16384)
+    term.setCursorBlink(false)
+    local x, y = term.getCursorPos()
+    x = 1
+    local w, h = term.getSize()
+    message = "panic: " .. (message or "unknown")
+    for word in message:gmatch "%S+" do
+        if x + #word >= w then
+            x, y = 1, y + 1
+            if y > h then
+                term.scroll(1)
+                y = y - 1
+            end
+        end
+        term.setCursorPos(x, y)
+        if x == 1 then term.clearLine() end
+        term.write(word .. " ")
+        x = x + #word + 1
+    end
+    x, y = 1, y + 1
+    if y > h then
+        term.scroll(1)
+        y = y - 1
+    end
+    if debug then
+        local traceback = debug.traceback(nil, 2)
+        for line in traceback:gmatch "[^\n]+" do
+            term.setCursorPos(1, y)
+            term.write(line)
+            y = y + 1
+            if y > h then
+                term.scroll(1)
+                y = y - 1
+            end
+        end
+    end
+    term.setCursorPos(1, y)
+    term.setTextColor(2)
+    term.write("panic: We are hanging here...")
+    mainThread = nil
+    if _HEADLESS then os.shutdown(1) end
+    while true do coroutine.yield() end
+end
+
+local function minver(version)
+    local res
+    if _CC_VERSION then res = version <= _CC_VERSION
+    elseif not _HOST then res = false
+    elseif _HOST:match("ComputerCraft 1%.1%d+") ~= version:match("1%.1%d+") then
+      version = version:gsub("(1%.)([02-9])", "%10%2")
+      local host = _HOST:gsub("(ComputerCraft 1%.)([02-9])", "%10%2")
+      res = version <= host:match("ComputerCraft ([0-9%.]+)")
+    else res = version <= _HOST:match("ComputerCraft ([0-9%.]+)") end
+    return res
+end
+
+if not minver "1.87.0" then HAL.panic("Phoenix requires ComputerCraft 1.87.0 or later. Please upgrade your version of ComputerCraft.") end
+
+local filesystems = HAL.filesystems
+
+-- craftos fs implementation
+
+do
+    local file = fs.open("/meta.ltn", "r")
+    if file then
+        filesystems.craftos.meta = unserialize(file.readAll()) or filesystems.craftos.meta
+        filesystems.craftos.lastDispatch = os.epoch "utc"
+        file.close()
+    end
+end
+
+shutdownHooks[#shutdownHooks+1] = function()
+    syslog.log("Syncing filesystem")
+    local file = fs.open(filesystems.craftos.metapath, "w")
+    if file then
+        file.write(serialize(filesystems.craftos.meta, {compact = true}))
+        file.close()
+    end
+end
+
+if args.fsmeta then
+    local file = fs.open(args.fsmeta, "r")
+    if file then
+        local meta = unserialize(file.readAll())
+        file.close()
+        if meta then
+            local function merge(src, dest)
+                for k, v in pairs(src) do
+                    if dest[k] and type(dest[k]) == "table" and type(v) == "table" then merge(v, dest[k])
+                    else dest[k] = v end
+                end
+            end
+            merge(meta, filesystems.craftos.meta)
+        end
+    end
+end
+
+function filesystems.craftos:getmeta(user, path, nolink)
+    local stack = {}
+    local t = self.meta
+    local parts = split(path, "/\\")
+    for i, p in ipairs(parts) do
+        if p == ".." then
+            t = table.remove(stack)
+            if not t then return nil end
+        elseif not p:match "^%.*$" then
+            if not t then return nil
+            elseif t.meta.type ~= "directory" then error("Not a directory", 2)
+            elseif t.meta.permissions[user] then if not t.meta.permissions[user].execute then error("Permission denied", 2) end
+            elseif not t.meta.worldPermissions.execute then error("Permission denied", 2) end
+            stack[#stack+1] = t
+            t = t.contents[p]
+            if t and t.meta.type == "link" and not nolink then
+                local link = filesystem.combine(t.meta.link, table.unpack(parts, i + 1))
+                if fs.combine(link) == fs.combine(path) then error("Loop in link", 2) end
+                error {link = true, path = link, orig = path}
+            end
+        end
+    end
+    return t and t.meta
+end
+
+function filesystems.craftos:setmeta(user, path, meta, nolink)
+    local stack = {}
+    local t = self.meta
+    local name
+    local parts = split(path, "/\\")
+    for i, p in ipairs(parts) do
+        if p == ".." then
+            t = table.remove(stack)
+            if not t then error("Not a directory", 2) end
+        elseif not p:match "^%.*$" then
+            if t.meta.type ~= "directory" then error("Not a directory", 2)
+            elseif t.meta.permissions[user] then if not t.meta.permissions[user].execute then error("Permission denied", 2) end
+            elseif not t.meta.worldPermissions.execute then error("Permission denied", 2) end
+            if not t.contents[p] then t.contents[p] = { -- Initialize with default directory meta if not present
+                meta = {                                -- This means the directory was created on-disk but the metadata was never set
+                    type = "directory",                 -- We'll set it properly at the end (or something)
+                    owner = t.meta.owner or "root",
+                    permissions = {
+                        root = {read = true, write = true, execute = true}
+                    },
+                    worldPermissions = {read = true, write = false, execute = true},
+                    setuser = false
+                },
+                contents = {}
+            } end
+            stack[#stack+1] = t
+            t = t.contents[p]
+            name = p
+            if t and t.meta.type == "link" and not nolink then
+                local link = filesystem.combine(t.meta.link, table.unpack(parts, i + 1))
+                if fs.combine(link) == fs.combine(path) then error("Loop in link", 2) end
+                error {link = true, path = link, orig = path}
+            end
+        end
+    end
+    if meta ~= nil then
+        t.meta = {
+            type = meta.type,
+            owner = meta.owner,
+            permissions = deepcopy(meta.permissions),
+            worldPermissions = deepcopy(meta.worldPermissions),
+            setuser = meta.setuser,
+            link = meta.link
+        }
+        if meta.type ~= "directory" then t.contents = nil end
+    else stack[#stack].contents[name] = nil end
+    if os.epoch "utc" - self.lastDispatch > 1000 then
+        local file = assert(fs.open(self.metapath, "w"))
+        file.write(serialize(self.meta, {minified = true}))
+        file.close()
+        self.lastDispatch = os.epoch "utc"
+    end
+end
+
+function filesystems.craftos:new(process, path, options)
+    expect.field(options, "ro", "boolean", "nil")
+    -- CraftOS mounts will always require root
+    if process.user ~= "root" then error("Could not mount " .. path .. ": Permission denied", 3)
+    elseif not fs.isDir(path) then error("Could not mount " .. path .. ": No such directory", 3) end
+    return setmetatable({
+        path = path,
+        readOnly = options.ro
+    }, {__index = self})
+end
+
+function filesystems.craftos:open(process, path, mode)
+    local ok, stat = pcall(self.stat, self, process, path)
+    if not ok then
+        if type(stat) == "table" then error(stat) end
+        return nil, stat
+    elseif not stat then
+        if mode:sub(1, 1) == "w" or mode:sub(1, 1) == "a" then
+            if self.readOnly then return nil, "Read-only filesystem" end
+            local pok, pstat = pcall(self.stat, self, process, fs.getDir(path))
+            if not pok or not pstat then
+                if type(pstat) == "table" then error(pstat) end
+                local mok, err = pcall(self.mkdir, self, process, fs.getDir(path))
+                if not mok then
+                    if type(err) == "table" then error(err) end
+                    return nil, err:gsub("kernel:%d: ", "")
+                end
+                pstat = self:stat(process, fs.getDir(path))
+                if not pstat then return nil, "Could not stat " .. fs.getDir(path) end
+            end
+            if process.user ~= "root" then
+                local perms = pstat.permissions[process.user] or pstat.worldPermissions
+                if not perms.write then return nil, "Permission denied" end
+            end
+            local meta = {
+                type = "file",
+                owner = process.user,
+                permissions = deepcopy(pstat.permissions),
+                worldPermissions = deepcopy(pstat.worldPermissions),
+                setuser = false
+            }
+            -- We do a swap here so it doesn't break if pstat.owner == process.user
+            if pstat.owner then
+                local t = meta.permissions[pstat.owner]
+                meta.permissions[pstat.owner] = nil
+                meta.permissions[process.user] = t
+            end
+            self:setmeta(process.user, fs.combine(self.path, path), meta)
+            local file, err = fs.open(fs.combine(self.path, path), mode)
+            if not file then return file, err end
+            return setmetatable(file, {__name = "file"})
+        else return nil, "File not found" end
+    elseif stat.type == "directory" then return nil, "Is a directory" end
+    local perms = stat.permissions[process.user] or stat.worldPermissions
+    --syslog.debug(path, mode, perms.read, perms.write, perms.execute)
+    if process.user ~= "root" and ((mode:sub(1, 1) == "r" and not perms.read) or ((mode:sub(1, 1) == "w" or mode:sub(1, 1) == "a") and not perms.write)) then return nil, "Permission denied" end
+    if stat.type == "fifo" then
+        local meta = self:getmeta(process.user, fs.combine(self.path, path))
+        local fifo = fifos[meta]
+        if not fifo then
+            fifo = {data = ""}
+            fifos[meta] = fifo
+        end
+        return filesystem.fifohandle(process, fifo, mode)
+    end
+    local file, err = fs.open(fs.combine(self.path, path), mode)
+    if not file then return nil, err end
+    return setmetatable(file, {__name = "file"})
+end
+
+function filesystems.craftos:list(process, path)
+    local stat = self:stat(process, path)
+    if not stat or stat.type ~= "directory" then error(path .. ": Not a directory", 2) end
+    if process.user ~= "root" then
+        local perms = stat.permissions[process.user] or stat.worldPermissions
+        if not perms.read then error(path .. ": Permission denied", 2) end
+    end
+    return fs.list(fs.combine(self.path, path))
+end
+
+-- TODO: Block access when a parent directory isn't readable
+function filesystems.craftos:stat(process, path, nolink)
+    local p = fs.combine(self.path, path)
+    if p:find(self.path:gsub("^/", ""):gsub("/$", ""), 1, false) ~= 1 then return nil end
+    local ok, attr = pcall(fs.attributes, p)
+    if not ok or not attr then return nil end
+    attr.type = attr.isDir and "directory" or "file"
+    attr.special = {}
+    attr.isDir = nil
+    if not attr.modified then attr.modified = attr.modification end
+    attr.modification = nil
+    attr.capacity = fs.getCapacity(p) or 0
+    attr.freeSpace = fs.getFreeSpace(p)
+    local ro = attr.isReadOnly
+    attr.isReadOnly = nil
+    local meta = self:getmeta(process.user, fs.combine(self.path, path), nolink)
+    -- The path may exist on the filesystem but have no metadata.
+    if meta then
+        attr.owner = meta.owner
+        attr.permissions = deepcopy(meta.permissions)
+        attr.worldPermissions = deepcopy(meta.worldPermissions)
+        attr.type = meta.type or attr.type
+        attr.setuser = meta.setuser
+        attr.link = meta.link
+    else
+        attr.owner = "root" -- all files are root-owned by default
+        attr.permissions = {
+            root = {read = true, write = true, execute = true}
+        }
+        attr.worldPermissions = {read = true, write = false, execute = true}
+        attr.setuser = false
+    end
+    if ro then
+        attr.worldPermissions.write = false
+        for _, v in pairs(attr.permissions) do v.write = false end
+    end
+    return attr
+end
+
+function filesystems.craftos:remove(process, path)
+    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
+    local stat = self:stat(process, path, true)
+    if not stat then return end
+    local function checkWriteRecursive(p)
+        local s = self:stat(process, p, true)
+        local perms = s.permissions[process.user] or s.worldPermissions
+        if process.user ~= "root" and not perms.write then error(p .. ": Permission denied", 3) end
+        if s.type == "directory" then
+            if process.user ~= "root" and not perms.read then error(p .. ": Permission denied", 3) end
+            for _, v in ipairs(fs.list(fs.combine(self.path, p))) do checkWriteRecursive(fs.combine(p, v)) end
+        end
+    end
+    checkWriteRecursive(path)
+    fs.delete(fs.combine(self.path, path))
+    self:setmeta(process.user, fs.combine(self.path, path), nil, true)
+end
+
+function filesystems.craftos:rename(process, from, to)
+    if self.readOnly then error("Read-only filesystem", 2) end
+    local fromstat = self:stat(process, from, true)
+    local tostat = self:stat(process, to, true)
+    if not fromstat then error(from .. ": No such file or directory", 2)
+    elseif tostat then error(to .. ": " .. tostat.type:gsub("%w", string.upper, 1) .. " already exists", 2) end
+    tostat = self:stat(process, fs.getDir(to))
+    if not tostat then
+        self:mkdir(process, fs.getDir(to))
+        tostat = self:stat(process, fs.getDir(to))
+    end
+    if process.user ~= "root" then
+        local perms = tostat.permissions[process.user] or tostat.worldPermissions
+        if not perms.write then error(to .. ": Permission denied", 2) end
+    end
+    fs.move(fs.combine(self.path, from), fs.combine(self.path, to))
+    self:setmeta(process.user, fs.combine(self.path, to), self:getmeta(process.user, fs.combine(self.path, from), true), true)
+    self:setmeta(process.user, fs.combine(self.path, from), nil, true)
+end
+
+function filesystems.craftos:mkdir(process, path)
+    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
+    local stat = self:stat(process, path)
+    if stat then
+        if stat.type == "directory" then return
+        else error(path .. ": File already exists", 2) end
+    end
+    local parts = split(path, "/\\")
+    local i = #parts
+    repeat
+        i=i-1
+        stat = self:stat(process, table.concat(parts, "/", 1, i))
+        if stat then
+            if stat.type == "directory" then break
+            else error(path .. ": File already exists", 2) end
+        end
+    until stat or i <= 0
+    if not stat then
+        if path:match "^/" then stat = assert(self:stat(process, "/"))
+        else stat = assert(filesystem.stat(process, process.dir)) end
+    end
+    if process.user ~= "root" then
+        local perms = stat.permissions[process.user] or stat.worldPermissions
+        if not perms.write then error(path .. ": Permission denied", 2) end
+    end
+    local meta = {
+        type = "directory",
+        owner = process.user,
+        permissions = deepcopy(stat.permissions),
+        worldPermissions = deepcopy(stat.worldPermissions)
+    }
+    if stat.owner then
+        local t = meta.permissions[stat.owner]
+        meta.permissions[stat.owner] = nil
+        meta.permissions[process.user] = t
+    end
+    i=i+1
+    while i <= #parts do
+        self:setmeta(process.user, fs.combine(self.path, table.concat(parts, "/", 1, i)), deepcopy(meta))
+        i=i+1
+    end
+    fs.makeDir(fs.combine(self.path, path))
+end
+
+function filesystems.craftos:link(process, path, location)
+    local stat = self:stat(process, path, true)
+    if stat then error(path .. ": File exists", 2) end
+    self:setmeta(process.user, fs.combine(self.path, path), nil, true)
+    assert(self:open(process, path, "w")).close()
+    local meta = self:getmeta(process.user, fs.combine(self.path, path), true)
+    meta.type, meta.link = "link", location
+    self:setmeta(process.user, fs.combine(self.path, path), meta, true)
+end
+
+function filesystems.craftos:mkfifo(process, path)
+    local stat = self:stat(process, path)
+    if stat then error(path .. ": File exists", 2) end
+    self:setmeta(process.user, fs.combine(self.path, path), nil, true)
+    assert(self:open(process, path, "w")).close()
+    local meta = self:getmeta(process.user, fs.combine(self.path, path), true)
+    meta.type = "fifo"
+    self:setmeta(process.user, fs.combine(self.path, path), meta, true)
+end
+
+function filesystems.craftos:chmod(process, path, user, mode)
+    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
+    local stat = self:stat(process, path, true)
+    if not stat then error(path .. ": No such file or directory", 2) end
+    if not stat.owner or (process.user ~= "root" and process.user ~= stat.owner) then error(path .. ": Permission denied", 2) end
+    local perms
+    if user == nil then perms = stat.worldPermissions
+    else
+        perms = stat.permissions[user]
+        if not perms then
+            perms = deepcopy(stat.worldPermissions)
+            stat.permissions[user] = perms
+        end
+    end
+    if type(mode) == "string" then
+        if mode:match "^[%+%-=][rwxs]+$" then
+            local m = mode:sub(1, 1)
+            local t = {}
+            for c in mode:gmatch("[rwxs]") do
+                if c == "r" then t.read = true
+                elseif c == "w" then t.write = true
+                elseif c == "s" then t.setuser = true
+                else t.execute = true end
+            end
+            if m == "+" then
+                if t.read then perms.read = true end
+                if t.write then perms.write = true end
+                if t.execute then perms.execute = true end
+                if t.setuser then stat.setuser = true end
+            elseif m == "-" then
+                if t.read then perms.read = false end
+                if t.write then perms.write = false end
+                if t.execute then perms.execute = false end
+                if t.setuser then stat.setuser = false end
+            else
+                perms.read = t.read or false
+                perms.write = t.write or false
+                perms.execute = t.execute or false
+                stat.setuser = t.setuser or false
+            end
+        else
+            perms.read = mode:sub(1, 1) ~= "-"
+            perms.write = mode:sub(2, 2) ~= "-"
+            perms.execute = mode:sub(3, 3) ~= "-"
+            stat.setuser = mode:sub(3, 3) == "s"
+        end
+    elseif type(mode) == "number" then
+        stat.setuser = bit32.btest(mode, 8)
+        perms.read = bit32.btest(mode, 4)
+        perms.write = bit32.btest(mode, 2)
+        perms.execute = bit32.btest(mode, 1)
+    else
+        if mode.read ~= nil then perms.read = mode.read end
+        if mode.write ~= nil then perms.write = mode.write end
+        if mode.execute ~= nil then perms.execute = mode.execute end
+        if mode.setuser ~= nil then stat.setuser = mode.setuser end
+    end
+    self:setmeta(process.user, fs.combine(self.path, path), deepcopy(stat), true)
+end
+
+function filesystems.craftos:chown(process, path, owner)
+    if self.readOnly then error(path .. ": Read-only filesystem", 2) end
+    local stat = self:stat(process, path, true)
+    if not stat then error(path .. ": No such file or directory", 2) end
+    if not stat.owner or (process.user ~= "root" and process.user ~= stat.owner) then error(path .. ": Permission denied", 2) end
+    stat.owner = owner
+    stat.setuser = false
+    self:setmeta(process.user, fs.combine(self.path, path), deepcopy(stat), true)
+end
+
+function filesystems.craftos:info()
+    return "craftos", self.path, {ro = self.readOnly}
+end
+
+-- drivefs implementation
+-- drivefs just inherits from craftos, but automatically locates drive mounts from hardware devices.
+
+setmetatable(filesystems.drivefs, {__index = filesystems.craftos})
+
+function filesystems.drivefs:stat(process, path)
+    local res, err = filesystems.craftos.stat(self, process, path)
+    if path == "" and res == nil then return {
+        size = 0,
+        type = "directory",
+        created = 0,
+        modified = 0,
+        owner = self.owner,
+        capacity = 0,
+        freeSpace = 0,
+        permissions = {[self.owner] = {read = false, write = true, execute = false}},
+        worldPermissions = {read = false, write = false, execute = false},
+        setuser = false
+    } end
+    return res, err
+end
+
+function filesystems.drivefs:new(process, src, options)
+    local drive = hardware.get(src)
+    if not drive then error("Could not find drive at " .. src) end
+    local path = hardware.call(process, drive, "getMountPath")
+    local fs = filesystems.craftos:new(process, path, options)
+    fs.drive = drive.uuid
+    fs.owner = process.user
+    fs.meta = {
+        meta = {
+            type = "directory",
+            owner = "root",
+            permissions = {
+                root = {read = true, write = true, execute = true}
+            },
+            worldPermissions = {read = true, write = false, execute = true},
+            setuser = false
+        },
+        contents = {}
+    }
+    fs.metapath = fs.combine(path, ".meta.ltn")
+    local file = fs.open(fs.metapath, "r")
+    if file then
+        fs.meta = unserialize(file.readAll()) or fs.meta
+        file.close()
+    end
+    return setmetatable(fs, {__index = self})
+end
+
+function filesystems.drivefs:info()
+    return "drivefs", self.drive, {ro = self.readOnly}
+end
+
+-- This syscall provides CraftOS APIs (and modules) without having to mount the entire ROM.
+-- It uses the process's environment, so if the API requires other CraftOS APIs, load them
+-- as globals in the process's environment first.
+function syscalls.loadCraftOSAPI(process, thread, apiName)
+    expect(1, apiName, "string")
+    local env
+    env = setmetatable({
+        dofile = function(path)
+            local file, err = fs.open(path, "rb")
+            if not file then error("Could not open module: " .. err, 0) end
+            local fn, err = load(file.readAll(), "@" .. path, nil, env)
+            file.close()
+            if not fn then error("Could not load module: " .. err, 0) end
+            return fn()
+        end,
+        require = function(name)
+            return env.dofile("rom/modules/main/" .. name:gsub("%.", "/") .. ".lua")
+        end
+    }, {__index = process.env})
+    env._ENV = env
+    if apiName:sub(1, 3) == "cc." then
+        local path = fs.combine("rom/modules/main", apiName:gsub("%.", "/") .. ".lua")
+        if not path:match "^/?rom/modules/main/" then error("Invalid module path", 0) end
+        return env.dofile(path)
+    else
+        if not apiName:match "^[a-z]+$" then error("Invalid API name", 0) end
+        local path = fs.combine("rom/apis", apiName .. ".lua")
+        local file, err = fs.open(path, "rb")
+        if not file then error("Could not open module: " .. err, 0) end
+        local fn, err = load(file.readAll(), "@" .. path, nil, env)
+        file.close()
+        if not fn then error("Could not load module: " .. err, 0) end
+        fn()
+        local t = {}
+        for k,v in pairs(env) do if k ~= "dofile" and k ~= "require" and k ~= "_ENV" then t[k] = v end end
+        return t
+    end
+end
+
+--- Redraws the specified TTY if on-screen.
+-- @tparam TTY tty The TTY to redraw
+-- @tparam boolean full Whether to draw the full screen, or just the changed regions
+function HAL.terminalRedraw(tty, full)
+    if _HEADLESS and tty == TTY[1] and not tty.isLocked then return end -- in headless mode, terminal.write draws directly
+    if tty.process then tty.process.eventQueue[#tty.process.eventQueue+1] = {"tty_redraw", {id = tty.id}} return
+    elseif currentTTY ~= tty and not tty.isMonitor then return end
+    local term = tty.term
+    local buffer = tty
+    if tty.isLocked then
+        if tty.isGraphics then
+            term.setGraphicsMode(2)
+            if term.setFrozen then term.setFrozen(true) end
+            if full then
+                term.clear()
+                term.drawPixels(0, 0, tty.graphicsBuffer)
+                for i = 0, 255 do term.setPaletteColor(i, tty.graphicsBuffer.palette[i][1], tty.graphicsBuffer.palette[i][2], tty.graphicsBuffer.palette[i][3]) end
+            else
+                if tty.graphicsBuffer.frozen then
+                    if term.setFrozen then term.setFrozen(false) end
+                    return
+                end
+                for _, v in ipairs(tty.graphicsBuffer.dirtyRects) do
+                    if v.color then term.setPixel(v.x, v.y, v.color, v.width, v.height)
+                    else term.drawPixels(v.x, v.y, v) end
+                end
+                for i in pairs(tty.graphicsBuffer.dirtyPalette) do term.setPaletteColor(i, tty.graphicsBuffer.palette[i][1], tty.graphicsBuffer.palette[i][2],tty.graphicsBuffer.palette[i][3]) end
+            end
+            if term.setFrozen then term.setFrozen(false) end
+            buffer.dirtyRects, buffer.dirtyPalette = {}, {}
+            return
+        end
+        if term.setGraphicsMode then term.setGraphicsMode(false) end
+        buffer = tty.textBuffer
+    elseif tty.isGraphics then
+        term.setGraphicsMode(false)
+        tty.isGraphics = false
+    end
+    term.setCursorBlink(false)
+    if full then
+        term.clear()
+        for y = 1, tty.size.height do
+            term.setCursorPos(1, y)
+            term.blit(buffer[y][1], buffer[y][2], buffer[y][3])
+        end
+        for i = 0, 15 do term.setPaletteColor(2^i, buffer.palette[i][1], buffer.palette[i][2], buffer.palette[i][3]) end
+    else
+        for y in pairs(buffer.dirtyLines) do
+            if not buffer[y] then error(debug.traceback(y)) end
+            term.setCursorPos(1, y)
+            if #buffer[y][1] ~= #buffer[y][2] or #buffer[y][2] ~= #buffer[y][3] then
+                syslog.log({level = "critical"}, "Bug in text writer! Inequal lengths: " .. #buffer[y][1] .. ", " .. #buffer[y][2] .. ", " .. #buffer[y][3])
+                error("Invalid lengths")
+            end
+            term.blit(buffer[y][1], buffer[y][2], buffer[y][3])
+        end
+        for i in pairs(buffer.dirtyPalette) do term.setPaletteColor(2^i, buffer.palette[i][1], buffer.palette[i][2], buffer.palette[i][3]) end
+    end
+    term.setCursorPos(buffer.cursor.x, buffer.cursor.y)
+    term.setCursorBlink(buffer.cursorBlink)
+    term.setTextColor(2^tonumber(buffer.colors.fg, 16))
+    buffer.dirtyLines, buffer.dirtyPalette = {}, {}
+end
+
+local PHOENIX_ROOT_UUID = "a6f53b7d-50f3-4e51-adef-8728c83e3f3a"
+
+function HAL.getUUID(makeUUID) return makeUUID(PHOENIX_ROOT_UUID, tostring(os.getComputerID())) end
+
 local driverTemplate = {
     name = "root",
     type = "computer",
@@ -35,7 +891,7 @@ function getNodeById(name)
     else
         -- We don't know the parent of this peripheral, so we have to traverse all modems :(
         for k in pairs(localPeripherals) do
-            if peripheral.getType(k) == "modem" and not peripheral.call(k, "isWireless") and deviceTreeRoot.children[k] and deviceTreeRoot.children[k].children[name] then
+            if HAL.peripheral.getType(k) == "modem" and not HAL.peripheral.call(k, "isWireless") and deviceTreeRoot.children[k] and deviceTreeRoot.children[k].children[name] then
                 return deviceTreeRoot.children[k].children[name]
             end
         end
@@ -44,11 +900,11 @@ end
 
 local function checkCall(self)
     self.internalState.peripheral = self.internalState.peripheral or {}
-    if not self.internalState.peripheral.call then self.internalState.peripheral.call = peripheral.call end
-    if self.internalState.peripheral.call == peripheral.call or not self.parent then
-        self.internalState.peripheral.getMethods = peripheral.getMethods
+    if not self.internalState.peripheral.call then self.internalState.peripheral.call = HAL.peripheral.call end
+    if self.internalState.peripheral.call == HAL.peripheral.call or not self.parent then
+        self.internalState.peripheral.getMethods = HAL.peripheral.getMethods
     else
-        self.internalState.peripheral.getMethods = function(id) return peripheral.call(self.parent.id, "getMethodsRemote", id) end
+        self.internalState.peripheral.getMethods = function(id) return HAL.peripheral.call(self.parent.id, "getMethodsRemote", id) end
     end
 end
 
@@ -63,16 +919,16 @@ end
 
 local function wrapModem(modem)
     return {
-        call = function(...) return peripheral.call(modem, "callRemote", ...) end,
-        getMethods = function(...) return peripheral.call(modem, "getMethodsRemote", ...) end,
+        call = function(...) return HAL.peripheral.call(modem, "callRemote", ...) end,
+        getMethods = function(...) return HAL.peripheral.call(modem, "getMethodsRemote", ...) end,
     }
 end
 
 local function peripheralTypeCallback(driver, type)
     return function(node)
         local types, fn
-        if node.parent == deviceTreeRoot then types, fn = {peripheral.getType(node.id)}, peripheral.call
-        else types, fn = {peripheral.call(node.parent.id, "getTypeRemote", node.id)}, function(...) return peripheral.call(node.parent.id, "callRemote", ...) end end
+        if node.parent == deviceTreeRoot then types, fn = {HAL.peripheral.getType(node.id)}, HAL.peripheral.call
+        else types, fn = {HAL.peripheral.call(node.parent.id, "getTypeRemote", node.id)}, function(...) return HAL.peripheral.call(node.parent.id, "callRemote", ...) end end
         for _, v in ipairs(types) do if v == type then node.internalState.peripheral = {call = fn} return hardware.register(node, driver) end end
     end
 end
@@ -268,12 +1124,12 @@ function drivers.root.methods:getIsOn(process)
 end
 
 function drivers.root.methods:getLabel(process)
-    return os.getComputerLabel()
+    return HAL.getComputerLabel()
 end
 
 function drivers.root.methods:setLabel(process, label)
     expect(1, label, "string", "nil")
-    os.setComputerLabel(label)
+    HAL.setComputerLabel(label)
 end
 
 function drivers.root.methods:turnOn(process) end -- do nothing
@@ -285,7 +1141,7 @@ function drivers.root.methods:shutdown(process, retval)
         hardware.deregister(deviceTreeRoot, drivers.root)
         syslog.log("Halting system")
         for _, v in ipairs(shutdownHooks) do v() end
-        os.shutdown(retval)
+        HAL.shutdown(retval)
         mainThread = nil
         while true do coroutine.yield() end
     end
@@ -299,7 +1155,7 @@ function drivers.root.methods:reboot(process)
         hardware.deregister(deviceTreeRoot, drivers.root)
         syslog.log("Rebooting system")
         for _, v in ipairs(shutdownHooks) do v() end
-        os.reboot()
+        HAL.reboot()
         mainThread = nil
         while true do coroutine.yield() end
     end
@@ -317,17 +1173,17 @@ function drivers.root:init()
     registerLoopback()
     if turtle then hardware.register(hardware.add(deviceTreeRoot, "turtle"), drivers.turtle) end
     for v in pairs(localPeripherals) do
-        if peripheral.isPresent(v) then
+        if HAL.peripheral.isPresent(v) then
             hardware.add(self, v)
         end
     end
-    self.displayName = os.getComputerLabel()
-    self.metadata.id = os.getComputerID()
+    self.displayName = HAL.getComputerLabel()
+    self.metadata.id = HAL.getComputerID()
 end
 
 function drivers.root:deinit()
     for v in pairs(localPeripherals) do
-        if peripheral.isPresent(v) and self.children[v] then
+        if HAL.peripheral.isPresent(v) and self.children[v] then
             hardware.remove(self.children[v])
         end
     end
@@ -342,20 +1198,20 @@ eventHooks.peripheral[#eventHooks.peripheral+1] = function(ev)
         if node then
             if not next(node.drivers) then
                 syslog.log({module = "Hardware", level = "warn"}, "No suitable driver found for " .. hardware.path(node) .. ", adding generic fallback")
-                for _, typ in ipairs{peripheral.getType(ev[2])} do hardware.register(node, genericDriver(peripheral, ev[2], typ)) end
+                for _, typ in ipairs{HAL.peripheral.getType(ev[2])} do hardware.register(node, genericDriver(HAL.peripheral, ev[2], typ)) end
             end
             hardware.broadcast(deviceTreeRoot, "device_added", {device = hardware.path(node)})
         else syslog.log({level = "error", module = "Hardware"}, "Could not create new device: " .. err) end
     else
         -- We don't know the parent of this peripheral, so we have to traverse all modems :(
         for k in pairs(localPeripherals) do
-            if peripheral.getType(k) == "modem" and not peripheral.call(k, "isWireless") and peripheral.call(k, "isPresentRemote", ev[2]) then
+            if HAL.peripheral.getType(k) == "modem" and not HAL.peripheral.call(k, "isWireless") and HAL.peripheral.call(k, "isPresentRemote", ev[2]) then
                 if not deviceTreeRoot.children[k] then hardware.add(deviceTreeRoot, k) end
                 local node, err = hardware.add(deviceTreeRoot.children[k], ev[2])
                 if node then
                     if not next(node.drivers) then
                         syslog.log({module = "Hardware", level = "warn"}, "No suitable driver found for " .. hardware.path(node) .. ", adding generic fallback")
-                        for _, typ in ipairs{peripheral.call(k, "getTypeRemote", ev[2])} do hardware.register(node, genericDriver(wrapModem(k), ev[2], typ)) end
+                        for _, typ in ipairs{HAL.peripheral.call(k, "getTypeRemote", ev[2])} do hardware.register(node, genericDriver(wrapModem(k), ev[2], typ)) end
                     end
                     hardware.broadcast(deviceTreeRoot.children[k], "device_added", {device = hardware.path(node)})
                 else syslog.log({level = "error", module = "Hardware"}, "Could not create new device: " .. err) end
@@ -459,7 +1315,7 @@ function drivers.peripheral_command:init()
     self.displayName = "Command block at " .. self.id
 end
 
-register "command"
+
 
 --#endregion
 --#region Computer peripheral
@@ -487,8 +1343,6 @@ function drivers.peripheral_command:init()
     self.displayName = (label or ("Computer " .. self.metadata.id)) .. " at " .. self.id
 end
 
-register "computer"
-hardware.listen(peripheralTypeCallback(drivers["peripheral_computer"], "turtle"), deviceTreeRoot)
 
 
 --#endregion
@@ -531,7 +1385,7 @@ function drivers.peripheral_drive:init()
     self.displayName = (self.internalState.peripheral.call(self.id, "getDiskLabel") or "No disk") .. " on drive " .. self.id
 end
 
-register "drive"
+
 
 eventHooks.disk = eventHooks.disk or {}
 eventHooks.disk[#eventHooks.disk+1] = function(ev)
@@ -573,7 +1427,7 @@ function drivers.peripheral_energy_storage:init()
     self.metadata.capacity = self.internalState.peripheral.call(self.id, "getEnergyCapacity")
 end
 
-register "energy_storage"
+
 
 --#endregion
 --#region Generic fluid storage peripheral
@@ -613,7 +1467,7 @@ function drivers.peripheral_fluid_storage:init()
     hardware.register(async, drivers.peripheral_fluid_storage_async)
 end
 
-register "fluid_storage"
+
 
 drivers.peripheral_fluid_storage_async = {
     name = "peripheral_fluid_storage_async",
@@ -687,7 +1541,7 @@ function drivers.peripheral_inventory:init()
     hardware.register(async, drivers.peripheral_inventory_async)
 end
 
-register "inventory"
+
 
 drivers.peripheral_inventory_async = {
     name = "peripheral_inventory_async",
@@ -806,7 +1660,7 @@ function drivers.peripheral_monitor:deinit()
     end
 end
 
-register "monitor"
+
 
 eventHooks.monitor_resize = eventHooks.monitor_resize or {}
 eventHooks.monitor_resize[#eventHooks.monitor_resize+1] = function(ev)
@@ -919,7 +1773,7 @@ function drivers.peripheral_printer:init()
     self.internalState.printer = {open = false}
 end
 
-register "printer"
+
 
 --#endregion
 --#region Redstone relay peripheral
@@ -969,7 +1823,7 @@ function drivers.peripheral_redstone_relay:init()
     end
 end
 
-register "redstone_relay"
+
 
 --#endregion
 --#region Speaker peripheral
@@ -1013,7 +1867,7 @@ function drivers.peripheral_speaker:init()
     self.displayName = "Speaker at " .. self.id
 end
 
-register "speaker"
+
 
 eventHooks.speaker_audio_empty = eventHooks.speaker_audio_empty or {}
 eventHooks.speaker_audio_empty[#eventHooks.speaker_audio_empty+1] = function(ev)
@@ -1149,7 +2003,7 @@ function drivers.peripheral_modem:deinit()
     if not self.metadata.wireless then for _, v in ipairs(self.internalState.modem.callbacks) do hardware.unlisten(v) end end
 end
 
-register "modem"
+
 
 eventHooks.modem_message = eventHooks.modem_message or {}
 eventHooks.modem_message[#eventHooks.modem_message+1] = function(ev)
@@ -1211,7 +2065,7 @@ end
 function drivers.loopback_modem.methods:transmit(process, channel, replyChannel, payload)
     expect(1, channel, "number")
     replyChannel = expect(2, replyChannel, "number", "nil") or channel
-    os.queueEvent("modem_message", self.uuid, channel, replyChannel, payload, 0)
+    HAL.queueEvent("modem_message", self.uuid, channel, replyChannel, payload, 0)
 end
 
 function drivers.loopback_modem:init()
@@ -1241,7 +2095,7 @@ if turtle then
         self.displayName = "Crafting table on side " .. self.id
     end
 
-    register "workbench"
+    
 
     local function directionalTurtleSyncMethod(name, typ)
         return function(self, process, side, arg)
@@ -1475,3 +2329,19 @@ if turtle then
 end
 
 --#endregion
+
+function HAL.initDrivers()
+    register "command"
+    register "computer"
+    register "drive"
+    register "energy_storage"
+    register "fluid_storage"
+    register "inventory"
+    register "monitor"
+    register "printer"
+    register "redstone_relay"
+    register "speaker"
+    register "modem"
+    if turtle then register "workbench" end
+    hardware.listen(peripheralTypeCallback(drivers["peripheral_computer"], "turtle"), deviceTreeRoot)
+end

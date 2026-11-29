@@ -23,14 +23,10 @@ PHOENIX_VERSION = "0.0.10"
 --- Build string of Phoenix.
 PHOENIX_BUILD = "PRERELEASE NONFREE $BUILD_DATE$"
 
---- Stores the start time of the kernel.
-systemStartTime = os.epoch "utc"
-
 --- Stores all kernel arguments passed on the command line.
 args = {
     init = "/sbin/init.lua",
     root = "/root",
-    rootfstype = "craftos",
     preemptive = true,
     quantum = 20000,
     splitkernpath = "/boot/kernel.lua.d",
@@ -88,6 +84,7 @@ if discord then discord("Phoenix", "Booting Phoenix " .. PHOENIX_VERSION) end
 -- ==== LOADER ====
 
 for _, v in ipairs(fs.list(fs.combine(args.root, args.splitkernpath))) do
+    if v == "01-hal" then v = "01-hal/computercraft.lua" end
     local file, err = fs.open(fs.combine(args.root, args.splitkernpath, v), "rb")
     if not file then (panic or error)("Could not read kernel part " .. v .. ": " .. err) end
     local fn, err = (loadstring or load)(file.readAll(), "=kernel:" .. v, "t", _ENV)

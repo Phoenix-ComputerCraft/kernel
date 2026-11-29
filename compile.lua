@@ -18,7 +18,8 @@ if has_lfs then
 end
 
 local args = {...}
-if #args < 2 then error("Usage: compile <kernel.lua> <output.lua>") end
+if #args < 2 then error("Usage: compile <kernel.lua> <output.lua> [platform]") end
+local platform = args[3] or "computercraft"
 
 local file, err = io.open(args[1], "r")
 if not file then error("Could not open kernel: " .. err) end
@@ -27,6 +28,7 @@ file:close()
 
 local parts = ""
 for _, v in ipairs((fs or syscall).list(args[1] .. ".d")) do
+    if v == "01-hal" then v = "01-hal/" .. platform .. ".lua" end
     file, err = io.open((fs or syscall).combine(args[1] .. ".d", v), "r")
     if not file then error("Could not open component " .. v .. ": " .. err) end
     parts = parts .. "--#region " .. v .. "\n\n" .. file:read("*a") .. "\n\n--#endregion\n\n"
